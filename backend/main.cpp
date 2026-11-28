@@ -1,0 +1,167 @@
+#include "common.h"
+#include "practice.h"
+#include "sync.h"
+
+#include <iostream>
+#include <regex>
+#include <trantor/utils/ConcurrentTaskQueue.h>
+#include <windows.h>
+
+namespace {
+
+using Request = drogon::HttpRequestPtr;
+using Reply = std::function<void(const drogon::HttpResponsePtr &)>;
+using Handler = std::function<JsonValue(const Request &)>;
+
+void replyWith(const Reply &reply, int status, const JsonValue &body) {
+    auto response = drogon::HttpResponse::newHttpJsonResponse(body);
+    response->setStatusCode(static_cast<drogon::HttpStatusCode>(status));
+    response->addHeader("Cache-Control", "no-store");
+    reply(response);
+}
+
+void replyError(const Reply &reply, int status, const std::string &message) {
+    JsonValue body(Json::objectValue);
+    body["error"] = message;
+    replyWith(reply, status, body);
+}
+
+void route(const std::string &path, drogon::HttpMethod method,
+           trantor::ConcurrentTaskQueue &work, int port, Handler handler, int status = 200) {
+    const auto suffix = ":" + std::to_string(port);
+    const auto loopback = "127.0.0.1" + suffix;
+    const auto localhost = "localhost" + suffix;
+    drogon::app().registerHandler(path,
+        [&work, handler = std::move(handler), method, status, loopback, localhost]
+        (const Request &req, Reply &&reply) {
+            const auto &host = req->getHeader("host");
+            const auto &origin = req->getHeader("origin");
+            if ((host != loopback && host != localhost) ||
+                (!origin.empty() && origin != "http://" + loopback && origin != "http://" + localhost)) {
+                replyError(reply, 403, "请从本机网页访问");
+                return;
+            }
+            if (method == drogon::Post && (!req->getJsonObject() || !req->getJsonObject()->isObject())) {
+                replyError(reply, 400, "请求需要 JSON 对象");
+                return;
+            }
+            if (work.getTaskCount() >= 16) {
+                replyError(reply, 503, "本地服务繁忙，请稍后重试");
+                return;
+            }
+            work.runTaskInQueue([req, reply = std::move(reply), handler, status] {
+                try {
+                    replyWith(reply, status, handler(req));
+                } catch (const ApiError &error) {
+                    replyError(reply, error.status, error.what());
+                } catch (const drogon::orm::DrogonDbException &error) {
+                    LOG_ERROR << error.base().what();
+                    replyError(reply, 500, "本地数据库请求失败，请查看后端日志");
+                } catch (const std::exception &error) {
+                    LOG_ERROR << error.what();
+                    replyError(reply, 500, "本地服务处理失败，请查看后端日志");
+                }
+            });
+        }, {method});
+}
+
+std::int64_t parseSession(const std::string &id) {
+    if (id.empty() || id.size() > 18 || id.find_first_not_of("0123456789") != std::string::npos) {
+        throw ApiError(400, "无效的练习组编号");
+    }
+    return std::stoll(id);
+}
+
+JsonValue ok() {
+    JsonValue body(Json::objectValue);
+    body["ok"] = true;
+    return body;
+}
+
+}  // namespace
+
+int main(int argc, char **argv) {
+    if (argc != 5) {
+        std::cerr << "Usage: cf_guide <web-port> <postgres-port> <web-root> <instance-id>\n";
+        return 2;
+    }
+    try {
+        const int port = std::stoi(argv[1]);
+        const int pgPort = std::stoi(argv[2]);
+        const std::string instance = argv[4];
+        char upstream[512];
+        const auto originLength = GetEnvironmentVariableA("CF_API_ORIGIN", upstream, sizeof(upstream));
+        const std::string origin = originLength > 0 && originLength < sizeof(upstream)
+            ? upstream : "https://codeforces.com";
+
+        auto database = Database::newPgClient("host=127.0.0.1 port=" + std::to_string(pgPort) +
+            " dbname=postgres user=cf_guide connect_timeout=5 application_name=cf_guide", 2);
+        database->setTimeout(10.0);
+        auto &app = drogon::app();
+        SyncRunner sync(*database, app.getLoop(), origin);
+        trantor::ConcurrentTaskQueue work(2, "cf-http");
+
+        route("/healthz", drogon::Get, work, port, [&](const Request &) {
+            database->execSqlSync("SELECT 1 FROM profiles LIMIT 1");
+            auto body = ok();
+            body["instance"] = instance;
+            return body;
+        });
+        route("/api/dashboard", drogon::Get, work, port, [&](const Request &) {
+            auto body = dashboard(*database);
+            body["job"] = sync.progress();
+            return body;
+        });
+        route("/api/contests", drogon::Get, work, port, [&](const Request &) {
+            return sync.contests();
+        });
+        route("/api/contests", drogon::Post, work, port, [&](const Request &) {
+            return sync.contests(true);
+        }, 202);
+        route("/api/bind", drogon::Post, work, port, [&](const Request &request) {
+            const auto &body = *request->getJsonObject();
+            const auto value = body["handle"];
+            static const std::regex format("[A-Za-z0-9_.-]{1,30}");
+            if (!value.isString() || !std::regex_match(value.asString(), format)) {
+                throw ApiError(400, "请输入有效的 Codeforces handle");
+            }
+            sync.request(value.asString(), true);
+            return ok();
+        }, 202);
+        route("/api/sync", drogon::Post, work, port, [&](const Request &) {
+            sync.request("", true);
+            return ok();
+        }, 202);
+        route("/api/practice", drogon::Get, work, port, [&](const Request &request) {
+            auto session = practiceSession(*database, parseSession(request->getParameter("id")));
+            if (session.isNull()) {
+                throw ApiError(404, "没有找到这组练习");
+            }
+            return session;
+        });
+        route("/api/practice", drogon::Post, work, port, [&](const Request &) {
+            return makePractice(*database);
+        });
+        route("/api/practice/action", drogon::Post, work, port, [&](const Request &request) {
+            const auto &body = *request->getJsonObject();
+            if (!body["id"].isString() || !body["action"].isString() ||
+                (!body["position"].isNull() && !body["position"].isInt()) ||
+                (body["action"].asString() == "reflection" && !body["reflection"].isString())) {
+                throw ApiError(400, "无效的练习操作");
+            }
+            const auto action = body["action"].asString();
+            return updatePractice(*database, parseSession(body["id"].asString()), body["position"].asInt(),
+                                  action, action == "reflection" ? body["reflection"].asString() : "");
+        });
+
+        app.registerBeginningAdvice([&] {
+            sync.recover();
+            app.getLoop()->runEvery(60.0, [&] { sync.request("", false); });
+        });
+        app.setDocumentRoot(argv[3]).setThreadNum(2).setClientMaxBodySize(64 * 1024)
+            .addListener("127.0.0.1", static_cast<uint16_t>(port)).run();
+    } catch (const std::exception &error) {
+        std::cerr << error.what() << '\n';
+        return 1;
+    }
+}
