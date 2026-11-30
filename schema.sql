@@ -11,7 +11,7 @@ CREATE TABLE IF NOT EXISTS profiles (
 
 CREATE TABLE IF NOT EXISTS sync_states (
     profile_id smallint NOT NULL REFERENCES profiles (id),
-    scope text NOT NULL CHECK (scope IN ('profile', 'rating', 'submissions', 'catalog')),
+    scope text NOT NULL CHECK (scope IN ('profile', 'rating', 'submissions', 'sources', 'catalog')),
     status text NOT NULL DEFAULT 'idle'
         CHECK (status IN ('idle', 'running', 'ready', 'failed')),
     checkpoint jsonb NOT NULL DEFAULT '{}'::jsonb
@@ -20,6 +20,15 @@ CREATE TABLE IF NOT EXISTS sync_states (
     last_success_at timestamptz,
     last_error text,
     PRIMARY KEY (profile_id, scope)
+);
+
+ALTER TABLE sync_states DROP CONSTRAINT IF EXISTS sync_states_scope_check;
+ALTER TABLE sync_states ADD CONSTRAINT sync_states_scope_check
+    CHECK (scope IN ('profile', 'rating', 'submissions', 'sources', 'catalog'));
+
+CREATE TABLE IF NOT EXISTS source_authorizations (
+    profile_id smallint PRIMARY KEY REFERENCES profiles (id),
+    encrypted_credentials text NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS rating_changes (
@@ -47,6 +56,50 @@ CREATE TABLE IF NOT EXISTS problems (
     UNIQUE (contest_id, problem_index)
 );
 
+CREATE TABLE IF NOT EXISTS practice_skills (
+    skill_key text PRIMARY KEY,
+    topic text NOT NULL,
+    label text NOT NULL,
+    criterion text NOT NULL
+);
+
+ALTER TABLE practice_skills
+    ADD COLUMN IF NOT EXISTS exact_match_only boolean NOT NULL DEFAULT false;
+
+-- Problem keys are from Codeforces. Marks can be loaded before the first catalog sync.
+CREATE TABLE IF NOT EXISTS problem_skills (
+    contest_id bigint NOT NULL,
+    problem_index text NOT NULL,
+    skill_key text NOT NULL REFERENCES practice_skills (skill_key),
+    PRIMARY KEY (contest_id, problem_index, skill_key)
+);
+
+ALTER TABLE problem_skills
+    ADD COLUMN IF NOT EXISTS rationale text,
+    ADD COLUMN IF NOT EXISTS reference_url text CHECK (reference_url LIKE 'https://%'),
+    ADD COLUMN IF NOT EXISTS practice_requirement text,
+    ADD COLUMN IF NOT EXISTS common_mistake text;
+
+\ir sql/skill_catalog.sql
+\ir sql/pitfall_catalog.sql
+
+CREATE OR REPLACE VIEW problem_skill_summary AS
+SELECT m.contest_id,m.problem_index,array_agg(DISTINCT s.topic) AS topics,
+       jsonb_agg(m.skill_key ORDER BY m.skill_key) AS skills
+FROM problem_skills m JOIN practice_skills s USING (skill_key)
+GROUP BY m.contest_id,m.problem_index;
+
+CREATE OR REPLACE FUNCTION practice_primary_topic(tags text[], marked_topics text[])
+RETURNS text LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
+    SELECT topic
+    FROM unnest(ARRAY['dp','graphs','dfs and similar','binary search','two pointers',
+        'data structures','strings','number theory','combinatorics','greedy',
+        'sortings','brute force','math','implementation']) WITH ORDINALITY AS priority(topic,rank)
+    WHERE topic=ANY(tags)
+    ORDER BY coalesce(topic=ANY(marked_topics),false) DESC,rank
+    LIMIT 1
+$$;
+
 CREATE TABLE IF NOT EXISTS submissions (
     cf_submission_id bigint PRIMARY KEY,
     profile_id smallint NOT NULL REFERENCES profiles (id),
@@ -68,6 +121,12 @@ CREATE INDEX IF NOT EXISTS submissions_by_problem
 CREATE INDEX IF NOT EXISTS submissions_accepted
     ON submissions (profile_id, problem_id, submitted_at, cf_submission_id)
     WHERE verdict = 'OK' AND problem_id IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS submission_sources (
+    cf_submission_id bigint PRIMARY KEY REFERENCES submissions (cf_submission_id),
+    source_bytes bytea NOT NULL,
+    fetched_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
 
 CREATE TABLE IF NOT EXISTS coverage_periods (
     profile_id smallint NOT NULL REFERENCES profiles (id),
@@ -114,7 +173,22 @@ ALTER TABLE practice_items
     ADD COLUMN IF NOT EXISTS reminder_ack_at timestamptz,
     ADD COLUMN IF NOT EXISTS reflection_updated_at timestamptz,
     ADD COLUMN IF NOT EXISTS reflection_used_at timestamptz,
-    ADD COLUMN IF NOT EXISTS focus_topic text CHECK (focus_topic = ANY(recommended_tags));
+    ADD COLUMN IF NOT EXISTS focus_topic text;
+
+ALTER TABLE practice_items
+    ADD COLUMN IF NOT EXISTS focus_skill text REFERENCES practice_skills (skill_key)
+        CHECK (focus_topic IS NOT NULL OR focus_skill IS NULL),
+    ADD COLUMN IF NOT EXISTS coverage_topic text CHECK (coverage_topic = ANY(recommended_tags));
+
+ALTER TABLE practice_items DROP CONSTRAINT IF EXISTS practice_items_focus_topic_check;
+ALTER TABLE practice_items ADD CONSTRAINT practice_items_focus_topic_check
+    CHECK (focus_topic IS NULL OR focus_topic = ANY(recommended_tags) OR focus_skill IS NOT NULL);
+
+UPDATE practice_items i
+SET coverage_topic=practice_primary_topic(i.recommended_tags,m.topics)
+FROM problems p LEFT JOIN problem_skill_summary m USING (contest_id,problem_index)
+WHERE i.problem_id=p.id AND i.coverage_topic IS NULL
+  AND practice_primary_topic(i.recommended_tags,m.topics) IS NOT NULL;
 
 UPDATE practice_items
 SET reflection = CASE
@@ -141,6 +215,64 @@ CREATE INDEX IF NOT EXISTS practice_items_by_problem ON practice_items (problem_
 CREATE UNIQUE INDEX IF NOT EXISTS practice_items_one_focus
     ON practice_items (session_id) WHERE focus_topic IS NOT NULL;
 
+CREATE TABLE IF NOT EXISTS problem_statements (
+    problem_id bigint PRIMARY KEY REFERENCES problems (id),
+    statement text NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS problem_statement_cache (
+    problem_id bigint PRIMARY KEY REFERENCES problems (id),
+    sections jsonb NOT NULL CHECK (jsonb_typeof(sections) = 'object')
+);
+
+CREATE TABLE IF NOT EXISTS practice_reviews (
+    session_id bigint NOT NULL,
+    position smallint NOT NULL,
+    state text NOT NULL CHECK (state IN ('queued','running','diagnosis','question','insufficient','failed')),
+    answers jsonb NOT NULL DEFAULT '[]'::jsonb,
+    result jsonb,
+    updated_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY (session_id, position),
+    FOREIGN KEY (session_id, position) REFERENCES practice_items (session_id, position)
+);
+
+CREATE TABLE IF NOT EXISTS practice_review_runs (
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    session_id bigint NOT NULL,
+    position smallint NOT NULL,
+    reflection text NOT NULL,
+    perception jsonb NOT NULL,
+    decision jsonb NOT NULL,
+    completed_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    FOREIGN KEY (session_id, position) REFERENCES practice_reviews (session_id, position)
+);
+
+CREATE INDEX IF NOT EXISTS practice_review_runs_by_item
+    ON practice_review_runs (session_id, position, id DESC);
+
+CREATE TABLE IF NOT EXISTS diagnostic_memory (
+    run_id bigint PRIMARY KEY REFERENCES practice_review_runs (id),
+    profile_id smallint NOT NULL REFERENCES profiles (id),
+    problem_id bigint NOT NULL REFERENCES problems (id),
+    topic text NOT NULL,
+    issue_key text NOT NULL,
+    variant_session_id bigint,
+    variant_position smallint,
+    CHECK ((variant_session_id IS NULL) = (variant_position IS NULL)),
+    FOREIGN KEY (variant_session_id, variant_position) REFERENCES practice_items (session_id, position)
+);
+
+ALTER TABLE diagnostic_memory
+    ADD COLUMN IF NOT EXISTS skill_key text REFERENCES practice_skills (skill_key);
+
+UPDATE diagnostic_memory m SET skill_key = 'binary_search_boundary_update'
+FROM practice_review_runs r
+WHERE r.id = m.run_id AND NOT (r.decision ? 'skillKey') AND m.skill_key IS NULL
+  AND m.topic = 'binary search' AND m.issue_key = 'boundary_update';
+
+CREATE INDEX IF NOT EXISTS diagnostic_memory_by_issue
+    ON diagnostic_memory (profile_id, topic, issue_key, run_id DESC);
+
 CREATE TABLE IF NOT EXISTS practice_timer_segments (
     id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     session_id bigint NOT NULL,
@@ -165,7 +297,7 @@ SELECT i.session_id, i.position, i.problem_id, i.recommended_rating,
        timer.elapsed_seconds,
        s.ended_at IS NULL AND accepted.submitted_at IS NULL
            AND i.skipped_at IS NULL AND timer.is_running AS is_running,
-       i.reflection, i.skipped_at, i.reminder_ack_at, i.focus_topic
+       i.reflection, i.skipped_at, i.reminder_ack_at, i.focus_topic, i.focus_skill, i.coverage_topic
 FROM practice_items i
 JOIN practice_sessions s ON s.id = i.session_id
 LEFT JOIN LATERAL (

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common.h"
+#include "source_auth.h"
 #include <chrono>
 #include <mutex>
 #include <trantor/utils/ConcurrentTaskQueue.h>
@@ -8,17 +9,22 @@
 class SyncRunner {
 public:
     SyncRunner(Database &db, trantor::EventLoop *loop, const std::string &origin);
-    void request(const std::string &handle, bool full);
+    void request(const std::string &handle, bool full, bool rerun = false);
     JsonValue progress();
     JsonValue contests(bool refresh = false);
+    JsonValue problemStatement(std::int64_t problem, std::int64_t contest, const std::string &index);
     void recover();
 
 private:
-    JsonValue get(const std::string &path);
+    std::pair<drogon::ReqResult, drogon::HttpResponsePtr> requestGet(
+        const std::string &path, const char *accept, double timeout,
+        const SourceCredentials *credentials = nullptr);
+    JsonValue get(const std::string &path, const SourceCredentials *credentials = nullptr);
     void refreshContests();
     void run(const std::string &handle, bool full);
-    void submissions(const std::string &handle);
-    void saveSubmissions(const JsonValue &page, const JsonValue &checkpoint, bool finish);
+    void submissions(const std::string &handle, const SourceCredentials *credentials = nullptr);
+    void saveSubmissions(const JsonValue &page, const JsonValue &checkpoint, bool finish,
+                         const std::string &scope, const std::string &sourceOwner);
     void scope(const std::string &name, const std::function<void()> &work);
 
     Database &db_;

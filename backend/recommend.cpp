@@ -6,6 +6,18 @@
 
 namespace practice {
 
+namespace {
+
+auto score(const Candidate &candidate, int target, const std::set<std::string> &uncovered) {
+    const int distance = std::abs(candidate.rating - target);
+    const bool hasGain = uncovered.count(candidate.coverageTopic) != 0;
+    return std::make_tuple(distance > preferredRatingWindow ? distance : 0, candidate.repeated,
+                           !hasGain, distance, candidate.tried,
+                           candidate.lastRecommended, candidate.contest, candidate.index);
+}
+
+}  // namespace
+
 int targetRating(int rating, const std::vector<Performance> &recent) {
     const int base = std::max(800, ((rating + 50) / 100) * 100);
     int sample = 0;
@@ -27,44 +39,52 @@ int targetRating(int rating, const std::vector<Performance> &recent) {
     return base;
 }
 
+std::optional<FocusMatch> findFocusMatch(const std::vector<Candidate> &candidates, int target,
+                                        const std::set<std::string> &uncovered, const std::vector<FocusNote> &notes) {
+    for (const bool matchSkill : {true, false}) {
+        for (const int window : {preferredRatingWindow, maxRatingWindow}) {
+            for (std::size_t index = 0; index < notes.size(); ++index) {
+                const auto &note = notes[index];
+                if (matchSkill ? note.skill.empty() : note.exactMatchOnly) continue;
+                auto best = candidates.size();
+                for (std::size_t i = 0; i < candidates.size(); ++i) {
+                    const auto &candidate = candidates[i];
+                    const bool matches = matchSkill ? candidate.skills.count(note.skill) != 0
+                                                   : candidate.tags.count(note.topic) != 0;
+                    if (matches && candidate.id != note.problem && !candidate.repeated &&
+                        std::abs(candidate.rating - target) <= window &&
+                        (best == candidates.size() ||
+                         score(candidate, target, uncovered) < score(candidates[best], target, uncovered))) {
+                        best = i;
+                    }
+                }
+                if (best != candidates.size()) return FocusMatch{best, index, matchSkill};
+            }
+        }
+    }
+    return std::nullopt;
+}
+
 Selection chooseFour(std::vector<Candidate> candidates, int target,
                      std::set<std::string> uncovered, const std::vector<FocusNote> &focusNotes) {
     Selection selection;
-    const auto score = [&](const Candidate &candidate) {
-        const int distance = std::abs(candidate.rating - target);
-        const auto gain = std::count_if(candidate.tags.begin(), candidate.tags.end(),
-            [&](const std::string &tag) { return uncovered.count(tag) != 0; });
-        return std::make_tuple(distance > 200 ? distance : 0, candidate.repeated,
-                               -gain, distance, candidate.tried,
-                               candidate.lastRecommended, candidate.contest, candidate.index);
-    };
+    candidates.erase(std::remove_if(candidates.begin(), candidates.end(), [&](const Candidate &candidate) {
+        return std::abs(candidate.rating - target) > maxRatingWindow;
+    }), candidates.end());
     const auto pick = [&](std::vector<Candidate>::iterator candidate) {
-        for (const auto &tag : candidate->tags) {
-            uncovered.erase(tag);
-        }
+        uncovered.erase(candidate->coverageTopic);
         selection.problems.push_back(std::move(*candidate));
         candidates.erase(candidate);
     };
-
-    for (const auto &note : focusNotes) {
-        auto best = candidates.end();
-        for (auto candidate = candidates.begin(); candidate != candidates.end(); ++candidate) {
-            if (candidate->id != note.problem && !candidate->repeated &&
-                std::abs(candidate->rating - target) <= 200 && candidate->tags.count(note.topic) &&
-                (best == candidates.end() || score(*candidate) < score(*best))) {
-                best = candidate;
-            }
-        }
-        if (best != candidates.end()) {
-            selection.focus = note;
-            pick(best);
-            break;
-        }
+    if (const auto match = findFocusMatch(candidates, target, uncovered, focusNotes)) {
+        selection.focus = focusNotes[match->note];
+        selection.matchedSkill = match->matchedSkill;
+        pick(candidates.begin() + match->candidate);
     }
     while (!candidates.empty() && selection.problems.size() < 4) {
         pick(std::min_element(candidates.begin(), candidates.end(),
             [&](const Candidate &left, const Candidate &right) {
-                return score(left) < score(right);
+                return score(left, target, uncovered) < score(right, target, uncovered);
             }));
     }
     return selection;

@@ -2,12 +2,16 @@ import { useCallback, useEffect, useRef, useState, type FormEvent } from "react"
 import { createRoot } from "react-dom/client";
 import { call } from "./api";
 import { Contests } from "./Contests";
+import { Review, SourceAuthorization } from "./Review";
 import "./style.css";
 
-type Scope = "profile" | "rating" | "catalog" | "submissions";
+type Scope = "profile" | "rating" | "catalog" | "submissions" | "sources";
 type Item = {
   position: number; contest: number; index: string; title: string; rating: number;
-  tags: string[]; newTags: string[]; reflection: string; skipped: boolean; focusTopic: string | null;
+  tags: string[]; newTags: string[]; skipped: boolean; focusTopic: string | null;
+  focusSkillLabel: string | null;
+  focusRationale: string | null; focusReference: string | null; focusRequirement: string | null;
+  focusMistake: string | null;
   reminderAcknowledged: boolean;
   acceptedAt: number | null; attempts: number; elapsed: number; running: boolean;
 };
@@ -22,6 +26,7 @@ type SyncState = {
 };
 type Topic = { name: string; covered: boolean; available: "near" | "far" | "none" };
 type Dashboard = {
+  sourceConfigured: boolean;
   profile: { handle: string; rating: number | null; maxRating: number | null } | null;
   ready: boolean; job: { running: boolean; error: string };
   coverage: { start: string; end: string; topics: Topic[] } | null;
@@ -32,7 +37,7 @@ type Dashboard = {
   submissions: { id: string; contest: number | null; index: string | null; title: string | null;
     language: string; verdict: string | null; at: number }[];
 };
-const scopes: Record<Scope, string> = { profile: "账户", rating: "比赛历史", catalog: "题库", submissions: "提交记录" };
+const scopes: Record<Scope, string> = { profile: "账户", rating: "比赛历史", catalog: "题库", submissions: "提交记录", sources: "提交源码" };
 const labels: Record<string, string> = {
   implementation: "模拟与实现", math: "数学", greedy: "贪心", "brute force": "枚举",
   sortings: "排序", "binary search": "二分查找", "two pointers": "双指针",
@@ -61,26 +66,6 @@ function elapsedAt(item: Item, takenAt: number, now: number) {
   return item.elapsed + (item.running ? Math.max(0, Math.floor((now - takenAt) / 1000)) : 0);
 }
 
-function Reflection({ item, busy, onSave }: {
-  item: Item; busy: boolean; onSave: (text: string) => Promise<boolean>;
-}) {
-  const [draft, setDraft] = useState<string | null>(null);
-  const value = draft ?? item.reflection;
-  return <form className="reflection" onSubmit={async (event) => {
-    event.preventDefault();
-    if (!busy && value !== item.reflection && await onSave(value)) {
-      setDraft((current) => current === value ? null : current);
-    }
-  }}>
-    <label>
-      <span>这道题的想法</span>
-      <textarea aria-label={`${item.title} 的想法`} rows={2} maxLength={2000} value={value}
-        placeholder="哪一步卡住了？哪个思路立刻想到了？" onChange={(event) => setDraft(event.target.value)} />
-    </label>
-    <button className="button small" disabled={busy || value === item.reflection}>保存想法</button>
-  </form>;
-}
-
 function Coverage({ data }: { data: Dashboard["coverage"] }) {
   const topics = data?.topics ?? Object.keys(labels).map((name) => ({ name, covered: false, available: "none" } as Topic));
   const count = topics.filter((topic) => topic.covered).length;
@@ -96,7 +81,7 @@ function Coverage({ data }: { data: Dashboard["coverage"] }) {
         <span className="topic-dot" aria-hidden="true">{topic.covered ? "✓" : ""}</span>
         <span title={topic.name}>{labels[topic.name] ?? topic.name}</span>
         <small>{topic.covered ? "已推荐" : !data || topic.available === "near" ? "待补齐"
-          : topic.available === "far" ? "区间外有题" : "暂无可用题"}</small>
+          : topic.available === "far" ? "扩大到 ±600 有题" : "暂无可用题"}</small>
       </li>)}
     </ul>
   </section>;
@@ -109,10 +94,10 @@ function SyncPanel({ data }: { data: Dashboard }) {
   return <section className="panel sync-panel">
     <h2>同步状态</h2>
     <ul className="sync-list">
-      {(Object.keys(scopes) as Scope[]).map((scope) => {
+      {(Object.keys(scopes) as Scope[]).filter((scope) => scope !== "sources" || data.sourceConfigured).map((scope) => {
         const state = data.sync[scope];
         const checkpoint = state?.checkpoint;
-        const detail = state?.error || (scope === "submissions" && state?.status === "running" && !checkpoint?.complete
+        const detail = state?.error || ((scope === "submissions" || scope === "sources") && state?.status === "running" && !checkpoint?.complete
           ? checkpoint?.catchUp ? "正在追平新增提交" : checkpoint?.offset ? `正在导入历史记录，已扫描约 ${checkpoint.offset - 1} 条` : "正在拉取最近提交"
           : state?.success ? `上次成功 ${timeLabel(state.success)}` : "");
         return <li key={scope}><div><span>{scopes[scope]}</span><span className={`sync-status ${state?.status ?? "idle"}`}>
@@ -126,7 +111,7 @@ function SyncPanel({ data }: { data: Dashboard }) {
 
 function PracticeList({ session, takenAt, now, busy, onAction, notificationPermission, enableNotification }: {
   session: Session; takenAt: number; now: number; busy: boolean;
-  onAction: (action: string, position?: number, reflection?: string) => Promise<boolean>;
+  onAction: (action: string, position?: number) => Promise<boolean>;
   notificationPermission: NotificationPermission | "unavailable";
   enableNotification: () => void;
 }) {
@@ -147,36 +132,44 @@ function PracticeList({ session, takenAt, now, busy, onAction, notificationPermi
     {session.items.map((item) => {
       const seconds = elapsedAt(item, takenAt, now);
       const canPractice = session.end === null && item.acceptedAt === null;
+      const openProblem = () => { if (canPractice && !item.skipped && !item.running) void onAction("start", item.position); };
       return <article key={item.position} className="panel problem">
         <div className="problem-head">
           <div><div className="problem-code">{item.contest}{item.index} <span>·</span> {item.rating} rating</div>
-            <a href={problemUrl(item.contest, item.index)} target="_blank" rel="noreferrer">{item.title}</a></div>
+            <a href={problemUrl(item.contest, item.index)} target="_blank" rel="noreferrer"
+              onClick={openProblem} onAuxClick={(event) => { if (event.button === 1) openProblem(); }}>{item.title}</a></div>
           {item.acceptedAt !== null ? <span className="pill ac" title={timeLabel(item.acceptedAt)}>AC</span>
             : item.skipped ? <span className="pill">已跳过</span> : null}
         </div>
-        <div className="problem-tags">{item.tags.map((tag) => {
-          const focused = tag === item.focusTopic;
-          const newlyCovered = item.newTags.includes(tag);
-          const description = focused
-            ? (newlyCovered ? "根据近期笔记安排，并补齐本周期主题" : "根据近期笔记安排的定向补练")
-            : (newlyCovered ? "本题补齐的主题" : tag);
-          return <span key={tag} className={focused ? "focus-tag" : newlyCovered ? "new-tag" : ""} title={description}>
-            {newlyCovered ? "+ " : ""}{focused ? "补练 · " : ""}{labels[tag] ?? tag}
-          </span>;
-        })}</div>
+        <div className="problem-tags">
+          {item.focusTopic && <span className="focus-tag">
+            {item.focusSkillLabel ? `考点补练 · ${item.focusSkillLabel}`
+              : `同主题练习 · ${labels[item.focusTopic] ?? item.focusTopic}`}
+          </span>}
+          {item.tags.map((tag) => {
+            const newlyCovered = item.newTags.includes(tag);
+            return <span key={tag} className={newlyCovered ? "new-tag" : ""} title={newlyCovered ? "本题补齐的主题" : tag}>
+              {newlyCovered ? "+ " : ""}{labels[tag] ?? tag}
+            </span>;
+          })}
+        </div>
+        {item.focusRequirement && <p className="muted">练习要求　{item.focusRequirement}</p>}
+        {item.focusMistake && <p className="muted">易错点　{item.focusMistake}</p>}
+        {item.focusRationale && <details className="review-materials">
+          <summary>查看补练依据</summary>
+          <p>{item.focusRationale}</p>
+          {item.focusReference && <p><a href={item.focusReference} target="_blank" rel="noreferrer">查看题目参考</a></p>}
+        </details>}
         <div className="problem-controls">
           <div className="metrics-inline"><span className={item.running ? "running time" : "time"}>{duration(seconds)}</span>
             <span className="muted">{item.attempts} 次提交</span></div>
           <div className="action-inline">
-            {canPractice && !item.skipped &&
-              <button className="button small" disabled={busy} onClick={() => void onAction(item.running ? "pause" : "start", item.position)}>
-                {item.running ? "暂停" : item.elapsed ? "继续计时" : "开始计时"}</button>}
             {canPractice && <button className="button small subtle" disabled={busy} onClick={() =>
               void onAction(item.skipped ? "undoSkip" : "skip", item.position)}>
               {item.skipped ? "撤销跳过" : "跳过此题"}</button>}
           </div>
         </div>
-        <Reflection item={item} busy={busy} onSave={(text) => onAction("reflection", item.position, text)} />
+        <Review id={session.id} position={item.position} contest={item.contest} />
       </article>;
     })}
   </section>;
@@ -391,7 +384,7 @@ function App() {
                   <div><h2>{selected.current ? "历史练习" : active ? "继续练习" : "开始一组练习"}</h2>
                     <p>{selected.current ? "查看本组题目、计时和结果，或补充反馈。"
                       : !data.ready ? "首次同步完成后，可按当前水平推荐四道题。"
-                      : active ? "提交会自动同步。单题累计计时满 30 分钟时会提醒。"
+                      : active ? "点击题目链接开始计时。单题累计满 30 分钟时会提醒。"
                       : "每组四道题，结合历史表现与本周期未覆盖的主题。"}</p></div>
                   {selected.current
                     ? <button className="button primary" onClick={() => showSession(null)}>返回工作台</button>
@@ -400,13 +393,15 @@ function App() {
                 </section>
                 {session && <PracticeList key={session.id} session={session} takenAt={takenAt} now={now} busy={busy}
                   notificationPermission={notificationPermission} enableNotification={() => void enableNotification()}
-                  onAction={(step, position, reflection) =>
-                    action("/api/practice/action", { id: session.id, action: step, position, reflection })} />}
+                  onAction={(step, position) =>
+                    action("/api/practice/action", { id: session.id, action: step, position })} />}
               </>}
           </div>
           <aside className="right-column">
             <Coverage data={data.coverage} />
             {data.profile && <SyncPanel data={data} />}
+            {data.profile && <SourceAuthorization configured={data.sourceConfigured}
+              onAuthorize={(key, secret) => action("/api/sources", { key, secret })} />}
           </aside>
         </div>}
     </main>

@@ -1,4 +1,5 @@
 #include "common.h"
+#include "analysis.h"
 #include "practice.h"
 #include "sync.h"
 
@@ -72,6 +73,13 @@ std::int64_t parseSession(const std::string &id) {
     return std::stoll(id);
 }
 
+int parsePosition(const std::string &position) {
+    if (position.size() != 1 || position[0] < '1' || position[0] > '4') {
+        throw ApiError(400, "无效的练习位置");
+    }
+    return position[0] - '0';
+}
+
 JsonValue ok() {
     JsonValue body(Json::objectValue);
     body["ok"] = true;
@@ -81,13 +89,14 @@ JsonValue ok() {
 }  // namespace
 
 int main(int argc, char **argv) {
-    if (argc != 5) {
-        std::cerr << "Usage: cf_guide <web-port> <postgres-port> <web-root> <instance-id>\n";
+    if (argc != 5 && argc != 6) {
+        std::cerr << "Usage: cf_guide <web-port> <postgres-port> <web-root> <instance-id> [model-port]\n";
         return 2;
     }
     try {
         const int port = std::stoi(argv[1]);
         const int pgPort = std::stoi(argv[2]);
+        const int modelPort = argc == 6 ? std::stoi(argv[5]) : 9081;
         const std::string instance = argv[4];
         char upstream[512];
         const auto originLength = GetEnvironmentVariableA("CF_API_ORIGIN", upstream, sizeof(upstream));
@@ -99,19 +108,47 @@ int main(int argc, char **argv) {
         database->setTimeout(10.0);
         auto &app = drogon::app();
         SyncRunner sync(*database, app.getLoop(), origin);
+        AnalysisRunner analysis(*database, sync, app.getLoop(), modelPort);
         trantor::ConcurrentTaskQueue work(2, "cf-http");
 
         route("/healthz", drogon::Get, work, port, [&](const Request &) {
             database->execSqlSync("SELECT 1 FROM profiles LIMIT 1");
             auto body = ok();
             body["instance"] = instance;
+            body["modelPort"] = modelPort;
             return body;
         });
         route("/api/dashboard", drogon::Get, work, port, [&](const Request &) {
             auto body = dashboard(*database);
             body["job"] = sync.progress();
+            body["sourceConfigured"] = sourceAuthorizationConfigured(*database);
             return body;
         });
+        route("/api/sources", drogon::Post, work, port, [&](const Request &request) {
+            const auto &body = *request->getJsonObject();
+            if (!body["key"].isString() || !body["secret"].isString()) {
+                throw ApiError(400, "请输入 Codeforces API Key 和 Secret");
+            }
+            authorizeSources(*database, {body["key"].asString(), body["secret"].asString()});
+            sync.request("", true, true);
+            return ok();
+        }, 202);
+        route("/api/review", drogon::Get, work, port, [&](const Request &request) {
+            return analysis.status(parseSession(request->getParameter("id")),
+                                   parsePosition(request->getParameter("position")));
+        });
+        route("/api/review", drogon::Post, work, port, [&](const Request &request) {
+            const auto &body = *request->getJsonObject();
+            if (!body["id"].isString() || !body["position"].isInt() ||
+                !body["action"].isString() || !body["text"].isString() ||
+                (body.isMember("reflection") && !body["reflection"].isString())) {
+                throw ApiError(400, "无效的复盘请求");
+            }
+            const auto reflection = body.isMember("reflection")
+                ? std::optional<std::string>(body["reflection"].asString()) : std::nullopt;
+            return analysis.request(parseSession(body["id"].asString()), body["position"].asInt(),
+                                    body["action"].asString(), body["text"].asString(), reflection);
+        }, 202);
         route("/api/contests", drogon::Get, work, port, [&](const Request &) {
             return sync.contests();
         });
@@ -156,6 +193,7 @@ int main(int argc, char **argv) {
 
         app.registerBeginningAdvice([&] {
             sync.recover();
+            analysis.recover();
             app.getLoop()->runEvery(60.0, [&] { sync.request("", false); });
         });
         app.setDocumentRoot(argv[3]).setThreadNum(2).setClientMaxBodySize(64 * 1024)

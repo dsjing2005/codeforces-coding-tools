@@ -1,15 +1,14 @@
 #include "sync.h"
+#include "problem_statement.h"
 #include "practice.h"
 
 #include <algorithm>
 #include <cctype>
 #include <thread>
 #include <vector>
+#include <drogon/utils/Utilities.h>
 
 namespace {
-
-constexpr int pageSize = 500;
-constexpr int advance = 450;
 
 bool sameHandle(const std::string &a, const std::string &b) {
     return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(),
@@ -99,13 +98,13 @@ void SyncRunner::recover() {
     });
 }
 
-void SyncRunner::request(const std::string &handle, bool full) {
+void SyncRunner::request(const std::string &handle, bool full, bool rerun) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (running_) {
         if (!handle.empty() && !sameHandle(handle, binding_)) {
             throw ApiError(409, "正在处理另一项同步，请稍后重试");
         }
-        pendingFull_ = pendingFull_ || (full && !full_);
+        pendingFull_ = pendingFull_ || (full && (!full_ || rerun));
         return;
     }
     running_ = true;
@@ -180,23 +179,49 @@ void SyncRunner::refreshContests() {
     }
 }
 
-JsonValue SyncRunner::get(const std::string &path) {
+std::pair<drogon::ReqResult, drogon::HttpResponsePtr> SyncRunner::requestGet(
+    const std::string &path, const char *accept, double timeout, const SourceCredentials *credentials) {
+    using namespace std::chrono;
+    auto request = drogon::HttpRequest::newHttpRequest();
+    request->addHeader("User-Agent", "Codeforces-Practice-Guide/0.1");
+    request->addHeader("Accept", accept);
+    const std::lock_guard<std::mutex> lock(apiMutex_);
+    std::this_thread::sleep_until(lastRequest_ + seconds(2));
+    const std::string apiPrefix = "/api/";
+    request->setPath(credentials ? apiPrefix + signedSourceRequest(path.substr(apiPrefix.size()), *credentials) : path);
+    lastRequest_ = steady_clock::now();
+    return api_->sendRequest(request, timeout);
+}
+
+JsonValue SyncRunner::problemStatement(std::int64_t problem, std::int64_t contest, const std::string &index) {
+    const auto existing = queryJson(db_, "SELECT sections FROM problem_statement_cache WHERE problem_id=$1", problem);
+    if (!existing.isNull()) return existing;
+    if (contest <= 0 || index.empty() || index.find_first_not_of(
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789") != std::string::npos) return {};
+
+    const auto path = "/problemset/problem/" + std::to_string(contest) + "/" + index + "?locale=en";
+    const auto [result, response] = requestGet(path, "text/html", 8);
+    if (result != drogon::ReqResult::Ok || !response || response->statusCode() != drogon::k200OK ||
+        response->body().size() > 2 * 1024 * 1024) return {};
+    auto statement = parseProblemStatement(response->body());
+    if (!statement.isNull()) {
+        statement["url"] = "https://codeforces.com" + path;
+        db_.execSqlSync(R"(
+            INSERT INTO problem_statement_cache(problem_id,sections) VALUES($1,$2::jsonb)
+            ON CONFLICT(problem_id) DO NOTHING
+        )", problem, encodeJson(statement));
+    }
+    return statement;
+}
+
+JsonValue SyncRunner::get(const std::string &path, const SourceCredentials *credentials) {
     using namespace std::chrono;
     std::string error;
     for (int attempt = 0; attempt < 3; ++attempt) {
         if (attempt > 0) {
             std::this_thread::sleep_for(seconds(1 << attempt));
         }
-        auto request = drogon::HttpRequest::newHttpRequest();
-        request->setPath("/api/" + path);
-        request->addHeader("User-Agent", "Codeforces-Practice-Guide/0.1");
-        request->addHeader("Accept", "application/json");
-        const auto [result, response] = [&] {
-            const std::lock_guard<std::mutex> lock(apiMutex_);
-            std::this_thread::sleep_until(lastRequest_ + seconds(2));
-            lastRequest_ = steady_clock::now();
-            return api_->sendRequest(request, 18);
-        }();
+        const auto [result, response] = requestGet("/api/" + path, "application/json", 18, credentials);
         if (result != drogon::ReqResult::Ok || !response) {
             error = "Codeforces 请求未完成（连接错误 " + std::to_string(static_cast<int>(result)) + "）";
             continue;
@@ -209,10 +234,11 @@ JsonValue SyncRunner::get(const std::string &path) {
         error = body ? body->get("comment", "Codeforces 返回错误").asString() :
                        "Codeforces 返回 HTTP " + std::to_string(status);
         if (status != 429 && status < 500 && error.find("limit") == std::string::npos) {
-            throw std::runtime_error(error);
+            throw std::runtime_error(credentials ?
+                "Codeforces 拒绝了源码请求，请确认 API Key 和 Secret 属于绑定的账号" : error);
         }
     }
-    throw std::runtime_error(error);
+    throw std::runtime_error(credentials ? "Codeforces 源码同步暂时失败，可再次尝试" : error);
 }
 
 void SyncRunner::scope(const std::string &name, const std::function<void()> &work) {
@@ -223,7 +249,7 @@ void SyncRunner::scope(const std::string &name, const std::function<void()> &wor
     )", name);
     try {
         work();
-        if (name != "submissions") {
+        if (name != "submissions" && name != "sources") {
             markSuccess(db_, name);
         }
     } catch (const std::exception &error) {
@@ -322,10 +348,46 @@ void SyncRunner::run(const std::string &requested, bool full) {
             });
         });
     }
-    scope("submissions", [&] { submissions(handle); });
+    bool importedWithSources = false;
+    if (sourceAuthorizationConfigured(db_)) {
+        scope("sources", [&] {
+            const auto credentials = sourceCredentials(db_);
+            submissions(handle, &credentials);
+            importedWithSources = true;
+        });
+    }
+    if (!importedWithSources) {
+        scope("submissions", [&] { submissions(handle); });
+    }
 }
 
-void SyncRunner::saveSubmissions(const JsonValue &page, const JsonValue &checkpoint, bool finish) {
+void SyncRunner::saveSubmissions(const JsonValue &page, const JsonValue &checkpoint, bool finish,
+                                 const std::string &scopeName, const std::string &sourceOwner) {
+    auto metadata = page;
+    JsonValue sources(Json::arrayValue);
+    for (auto &entry : metadata) {
+        JsonValue source;
+        JsonValue sourceCode;
+        JsonValue sourceBase64;
+        entry.removeMember("source", &source);
+        entry.removeMember("sourceCode", &sourceCode);
+        entry.removeMember("sourceBase64", &sourceBase64);
+        const auto &members = static_cast<const JsonValue &>(entry)["author"]["members"];
+        if (sourceOwner.empty() || !members.isArray()) continue;
+        const bool owned = std::any_of(members.begin(), members.end(), [&](const JsonValue &member) {
+            return sameHandle(member["handle"].asString(), sourceOwner);
+        });
+        if (!owned) continue;
+        const auto raw = sourceCode.isString() && !sourceCode.asString().empty() ? sourceCode.asString()
+            : source.isString() && !source.asString().empty() ? source.asString()
+            : sourceBase64.isString() ? drogon::utils::base64Decode(sourceBase64.asString()) : std::string();
+        if (!raw.empty()) {
+            JsonValue record(Json::objectValue);
+            record["id"] = entry["id"];
+            record["code"] = drogon::utils::base64Encode(raw);
+            sources.append(std::move(record));
+        }
+    }
     transact(db_, [&](Database &tx) {
         tx.execSqlSync("SELECT id FROM profiles WHERE id=1 FOR UPDATE");
         tx.execSqlSync(R"(
@@ -340,25 +402,46 @@ void SyncRunner::saveSubmissions(const JsonValue &page, const JsonValue &checkpo
                                 AND p.problem_index=x.problem->>'index'
             ON CONFLICT (cf_submission_id) DO UPDATE
             SET verdict=excluded.verdict,problem_id=coalesce(excluded.problem_id,submissions.problem_id)
-        )", encodeJson(page));
+        )", encodeJson(metadata));
+        if (!sources.empty()) {
+            tx.execSqlSync(R"(
+                INSERT INTO submission_sources(cf_submission_id,source_bytes)
+                SELECT DISTINCT ON (x.id) x.id,decode(x.code,'base64')
+                FROM jsonb_to_recordset($1::jsonb) AS x(id bigint,code text)
+                JOIN submissions s ON s.cf_submission_id=x.id AND s.profile_id=1
+                ON CONFLICT (cf_submission_id) DO NOTHING
+            )", encodeJson(sources));
+        }
         applyPracticeResults(tx);
         tx.execSqlSync(R"(
             UPDATE sync_states SET checkpoint=$1::jsonb,
                 status=CASE WHEN $2::boolean THEN 'ready' ELSE status END,
                 last_success_at=CASE WHEN $2::boolean THEN clock_timestamp() ELSE last_success_at END
-            WHERE profile_id=1 AND scope='submissions'
-        )", encodeJson(checkpoint), finish ? "true" : "false");
+            WHERE profile_id=1 AND scope=$3
+        )", encodeJson(checkpoint), finish ? "true" : "false", scopeName);
+        if (finish && scopeName == "sources") {
+            tx.execSqlSync(R"(
+                INSERT INTO sync_states(profile_id,scope,status,checkpoint,last_success_at)
+                VALUES(1,'submissions','ready',$1::jsonb,clock_timestamp())
+                ON CONFLICT(profile_id,scope) DO UPDATE SET status='ready',checkpoint=excluded.checkpoint,
+                    last_success_at=excluded.last_success_at,last_error=NULL
+            )", encodeJson(checkpoint));
+        }
         return true;
     });
 }
 
-void SyncRunner::submissions(const std::string &handle) {
+void SyncRunner::submissions(const std::string &handle, const SourceCredentials *credentials) {
+    const std::string scopeName = credentials ? "sources" : "submissions";
+    const std::string owner = credentials ? handle : "";
+    const unsigned pageSize = credentials ? 100 : 500;
+    const int advance = static_cast<int>(pageSize * 9 / 10);
     auto checkpoint = queryJson(db_, R"(
-        SELECT checkpoint FROM sync_states WHERE profile_id=1 AND scope='submissions'
-    )");
+        SELECT checkpoint FROM sync_states WHERE profile_id=1 AND scope=$1
+    )", scopeName);
     const auto page = [&](int offset) {
         auto entries = get("user.status?handle=" + handle + "&from=" + std::to_string(offset) +
-            "&count=" + std::to_string(pageSize));
+            "&count=" + std::to_string(pageSize), credentials);
         if (!entries.isArray()) {
             throw std::runtime_error("Codeforces 提交记录格式有误");
         }
@@ -372,12 +455,12 @@ void SyncRunner::submissions(const std::string &handle) {
             }
             if (entries.size() < pageSize) {
                 checkpoint["catchUp"] = true;
-                saveSubmissions(entries, checkpoint, false);
+                saveSubmissions(entries, checkpoint, false, scopeName, owner);
                 break;
             }
             offset += advance;
             checkpoint["offset"] = offset;
-            saveSubmissions(entries, checkpoint, false);
+            saveSubmissions(entries, checkpoint, false, scopeName, owner);
         }
     }
 
@@ -402,9 +485,9 @@ void SyncRunner::submissions(const std::string &handle) {
             JsonValue complete(Json::objectValue);
             complete["complete"] = true;
             complete["watermark"] = newest;
-            saveSubmissions(entries, complete, true);
+            saveSubmissions(entries, complete, true, scopeName, owner);
             return;
         }
-        saveSubmissions(entries, checkpoint, false);
+        saveSubmissions(entries, checkpoint, false, scopeName, owner);
     }
 }

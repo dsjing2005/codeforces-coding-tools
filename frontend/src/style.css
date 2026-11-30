@@ -172,10 +172,20 @@ input { padding: 9px 13px; min-width: 0; }
 .metrics-inline .muted { font-size: .83rem; }
 .time { font-variant-numeric: tabular-nums; font-family: ui-monospace, Consolas, monospace; font-weight: 650; }
 .time.running { color: var(--accent); }
-.reflection { display: grid; justify-items: end; gap: 8px; margin-top: 15px; }
-.reflection label { display: grid; gap: 6px; width: 100%; min-width: 0; }
-.reflection label span { font-size: .86rem; color: #314769; font-weight: 650; }
-.reflection textarea { width: 100%; padding: 9px 11px; line-height: 1.5; resize: vertical; }
+.review { margin-top: 15px; border-top: 1px solid #e5eaf2; padding-top: 12px; }
+.review summary, .review-materials summary { cursor: pointer; color: #314769; font-weight: 650; }
+.review-content, .review-form, .review-materials { margin-top: 10px; }
+.review-content { display: grid; gap: 10px; }
+.review-form { display: grid; gap: 8px; justify-items: start; }
+.review-form label { display: grid; width: 100%; gap: 5px; font-size: .89rem; }
+.review-form textarea, .review-form input { width: 100%; padding: 8px 10px; background: #fff; }
+.review-materials { font-size: .88rem; }
+.review-materials p, .review-materials details, .review-decision p { margin: 8px 0; }
+.review-decision { background: #f4f7fd; border-radius: 8px; padding: 10px 12px; }
+.review-decision ul, .review-timeline { padding-left: 20px; }
+.review-decision code { display: block; white-space: pre-wrap; overflow-wrap: anywhere; }
+.review-materials pre { overflow: auto; background: #f4f7fd; border-radius: 6px; padding: 8px; margin: 6px 0; }
+.review-text { white-space: pre-wrap; overflow-wrap: anywhere; }
 
 .records { padding: 22px; }
 .tabs { display: flex; gap: 12px; margin-top: 14px; border-bottom: 1px solid var(--line); }

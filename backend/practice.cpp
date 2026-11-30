@@ -2,6 +2,7 @@
 #include "recommend.h"
 #include "reflection.h"
 
+#include <algorithm>
 #include <set>
 #include <vector>
 
@@ -79,21 +80,102 @@ int recommendRating(Database &db) {
 }
 
 std::vector<practice::FocusNote> focusNotes(Database &db) {
+    const auto diagnoses = db.execSqlSync(R"(
+        SELECT i.session_id,i.position,i.problem_id,m.topic,m.run_id,coalesce(m.skill_key,'') AS skill,
+               coalesce(k.exact_match_only,false) AS exact_only
+        FROM practice_reviews c
+        JOIN practice_items i ON i.session_id=c.session_id AND i.position=c.position
+        JOIN LATERAL (
+            SELECT id,reflection,completed_at FROM practice_review_runs
+            WHERE session_id=c.session_id AND position=c.position ORDER BY id DESC LIMIT 1
+        ) r ON r.reflection=i.reflection
+        JOIN diagnostic_memory m ON m.run_id=r.id AND m.profile_id=1
+        LEFT JOIN practice_skills k ON k.skill_key=m.skill_key
+        WHERE c.state='diagnosis' AND m.variant_session_id IS NULL
+          AND r.completed_at>=CURRENT_TIMESTAMP-INTERVAL '14 days'
+          AND NOT EXISTS (
+              SELECT 1 FROM diagnostic_memory prev
+                WHERE prev.profile_id=m.profile_id AND prev.problem_id=m.problem_id AND prev.topic=m.topic
+                  AND (prev.skill_key=m.skill_key OR
+                       (prev.skill_key IS NULL AND m.skill_key IS NULL AND prev.issue_key=m.issue_key))
+                  AND prev.variant_session_id IS NOT NULL
+          )
+        ORDER BY r.completed_at DESC,m.run_id DESC
+    )");
+    std::vector<practice::FocusNote> notes;
+    for (const auto &row : diagnoses) {
+        notes.push_back({row["session_id"].as<std::int64_t>(), row["position"].as<int>(),
+            row["problem_id"].as<std::int64_t>(), row["topic"].as<std::string>(),
+            row["run_id"].as<std::int64_t>(), row["skill"].as<std::string>(), row["exact_only"].as<bool>()});
+    }
     const auto rows = db.execSqlSync(R"(
         SELECT i.session_id,i.position,i.problem_id,i.reflection
         FROM practice_items i JOIN practice_sessions s ON s.id=i.session_id
+        LEFT JOIN practice_reviews c ON c.session_id=i.session_id AND c.position=i.position
         WHERE s.profile_id=1 AND i.reflection_used_at IS NULL
           AND i.reflection_updated_at>=CURRENT_TIMESTAMP-INTERVAL '14 days'
+          AND (c.state IS NULL OR c.state='failed')
         ORDER BY i.reflection_updated_at DESC,i.session_id DESC,i.position
     )");
-    std::vector<practice::FocusNote> notes;
     for (const auto &row : rows) {
         for (const auto &tag : practice::weakTopics(row["reflection"].as<std::string>())) {
             notes.push_back({row["session_id"].as<std::int64_t>(), row["position"].as<int>(),
-                             row["problem_id"].as<std::int64_t>(), tag});
+                             row["problem_id"].as<std::int64_t>(), tag, 0, {}});
         }
     }
     return notes;
+}
+
+JsonValue practiceTopics(Database &db, const std::string &period) {
+    auto topics = queryJson(db, R"(
+        SELECT to_jsonb(target_tags) FROM coverage_periods WHERE profile_id=1 AND starts_on=$1::date
+    )", period);
+    return topics.isNull() ? topicList() : topics;
+}
+
+std::set<std::string> uncoveredTopics(Database &db, const std::string &period, const JsonValue &topics) {
+    auto uncovered = tagsFrom(topics);
+    const auto covered = db.execSqlSync(R"(
+        SELECT DISTINCT i.coverage_topic FROM practice_items i
+        JOIN practice_sessions s ON s.id=i.session_id
+        WHERE s.profile_id=1 AND s.period_start=$1::date AND i.coverage_topic IS NOT NULL
+    )", period);
+    for (const auto &row : covered) uncovered.erase(row[0].as<std::string>());
+    return uncovered;
+}
+
+std::vector<practice::Candidate> practiceCandidates(Database &db, const std::string &period, const JsonValue &topics,
+                                                    int target) {
+    const auto rows = db.execSqlSync(R"(
+        WITH recommended AS (
+            SELECT i.problem_id, bool_or(s.period_start=$1::date) AS repeated,
+                   coalesce(floor(extract(epoch FROM max(s.recommended_at)))::bigint,0) AS last
+            FROM practice_items i JOIN practice_sessions s ON s.id=i.session_id
+            WHERE s.profile_id=1 GROUP BY i.problem_id
+        )
+        SELECT p.id,p.contest_id,p.problem_index,p.title,p.rating,to_jsonb(p.tags) AS tags,
+               EXISTS (SELECT 1 FROM submissions x WHERE x.profile_id=1 AND x.problem_id=p.id) AS tried,
+               coalesce(r.repeated,false) AS repeated,coalesce(r.last,0) AS last,
+               coalesce(marked.skills,'[]'::jsonb) AS skills,
+               coalesce(practice_primary_topic(p.tags,marked.topics),'') AS coverage_topic
+        FROM problems p LEFT JOIN recommended r ON r.problem_id=p.id
+        LEFT JOIN problem_skill_summary marked USING (contest_id,problem_index)
+        WHERE p.in_catalog AND p.rating>=800 AND p.rating BETWEEN $3::int AND $4::int AND
+          p.tags && ARRAY(SELECT jsonb_array_elements_text($2::jsonb)) AND NOT EXISTS (
+            SELECT 1 FROM submissions x WHERE x.profile_id=1 AND x.problem_id=p.id AND x.verdict='OK'
+        )
+    )", period, encodeJson(topics), target - practice::maxRatingWindow, target + practice::maxRatingWindow);
+    std::vector<practice::Candidate> candidates;
+    candidates.reserve(rows.size());
+    for (const auto &row : rows) {
+        candidates.push_back({row["id"].as<std::int64_t>(), row["contest_id"].as<std::int64_t>(),
+            row["problem_index"].as<std::string>(), row["rating"].as<int>(),
+            tagsFrom(decodeJson(row["tags"].as<std::string>())), row["tried"].as<bool>(),
+            row["repeated"].as<bool>(), row["last"].as<std::int64_t>(),
+            tagsFrom(decodeJson(row["skills"].as<std::string>())), row["coverage_topic"].as<std::string>(),
+            row["title"].as<std::string>()});
+    }
+    return candidates;
 }
 
 JsonValue coverage(Database &db) {
@@ -109,14 +191,15 @@ JsonValue coverage(Database &db) {
                              greatest(800, trunc(()" + currentRating + R"( + 50) / 100) * 100)) AS difficulty
             FROM period p LEFT JOIN coverage_periods c ON c.profile_id=p.id AND c.starts_on=p.start
         ), covered AS (
-            SELECT DISTINCT unnest(i.recommended_tags) AS tag FROM practice_items i
+            SELECT DISTINCT i.coverage_topic AS tag FROM practice_items i
             JOIN practice_sessions s ON s.id=i.session_id
             JOIN target t ON t.start=s.period_start WHERE s.profile_id=1
         ), available AS (
-            SELECT tag, bool_or(abs(p.rating-t.difficulty)<=200) AS near
+            SELECT practice_primary_topic(p.tags,m.topics) AS tag,
+                   bool_or(abs(p.rating-t.difficulty)<=$2::int) AS near
             FROM target t JOIN problems p ON p.tags && t.tags
-            CROSS JOIN LATERAL unnest(p.tags) AS tag
-            WHERE p.in_catalog AND p.rating>=800 AND NOT EXISTS (
+            LEFT JOIN problem_skill_summary m USING (contest_id,problem_index)
+            WHERE p.in_catalog AND p.rating>=800 AND abs(p.rating-t.difficulty)<=$3::int AND NOT EXISTS (
                 SELECT 1 FROM submissions x WHERE x.profile_id=1 AND x.problem_id=p.id AND x.verdict='OK'
             )
             GROUP BY tag
@@ -129,7 +212,7 @@ JsonValue coverage(Database &db) {
             LEFT JOIN covered c ON c.tag=goal.tag
             LEFT JOIN available a ON a.tag=goal.tag
         )) FROM target t
-    )", encodeJson(topicList()));
+    )", encodeJson(topicList()), practice::preferredRatingWindow, practice::maxRatingWindow);
 }
 
 std::int64_t latestSession(Database &db) {
@@ -161,21 +244,27 @@ JsonValue practiceSession(Database &db, std::int64_t sessionId) {
                      'position',i.position,'contest',p.contest_id,'index',p.problem_index,
                      'title',p.title,'rating',i.recommended_rating,'tags',i.recommended_tags,
                      'newTags', ARRAY(
-                         SELECT tag FROM unnest(i.recommended_tags) AS tag
-                         JOIN coverage_periods c ON c.profile_id=s.profile_id AND c.starts_on=s.period_start
-                         WHERE tag=ANY(c.target_tags) AND NOT EXISTS (
+                         SELECT i.coverage_topic FROM coverage_periods c
+                         WHERE c.profile_id=s.profile_id AND c.starts_on=s.period_start
+                           AND i.coverage_topic=ANY(c.target_tags) AND NOT EXISTS (
                              SELECT 1 FROM practice_items prior JOIN practice_sessions earlier
                                  ON earlier.id=prior.session_id
                              WHERE earlier.profile_id=s.profile_id AND earlier.period_start=s.period_start
                                AND (earlier.id<s.id OR (earlier.id=s.id AND prior.position<i.position))
-                               AND tag=ANY(prior.recommended_tags)
-                         ) ORDER BY tag
+                               AND i.coverage_topic=prior.coverage_topic
+                         )
                      ), 'reflection',i.reflection,'skipped',i.skipped_at IS NOT NULL,'focusTopic',i.focus_topic,
+                     'focusSkill',k.skill_key,'focusSkillLabel',k.label,
+                     'focusRationale',mark.rationale,'focusReference',mark.reference_url,
+                     'focusRequirement',mark.practice_requirement,'focusMistake',mark.common_mistake,
                      'reminderAcknowledged',i.reminder_ack_at IS NOT NULL,
                      'acceptedAt',extract(epoch FROM i.accepted_at),
                      'attempts',i.total,'elapsed',i.elapsed_seconds,'running',i.is_running)
                      ORDER BY i.position)
                  FROM practice_progress i JOIN problems p ON p.id=i.problem_id
+                 LEFT JOIN practice_skills k ON k.skill_key=i.focus_skill
+                 LEFT JOIN problem_skills mark ON mark.contest_id=p.contest_id
+                     AND mark.problem_index=p.problem_index AND mark.skill_key=i.focus_skill
                  WHERE i.session_id=s.id
              ),'[]'::jsonb)) FROM practice_sessions s WHERE s.id=$1 AND s.profile_id=1
     )", sessionId, reminderSeconds);
@@ -250,71 +339,87 @@ JsonValue makePractice(Database &db) {
             ON CONFLICT DO NOTHING
         )", period, encodeJson(topicList()));
 
-        const auto tags = queryJson(tx, R"(
-            SELECT to_jsonb(c.target_tags) FROM coverage_periods c WHERE c.profile_id=1 AND c.starts_on=$1::date
-        )", period);
-        const auto covered = queryJson(tx, R"(
-            SELECT coalesce(jsonb_agg(DISTINCT tag),'[]'::jsonb) FROM practice_items i
-            JOIN practice_sessions s ON s.id=i.session_id
-            CROSS JOIN LATERAL unnest(i.recommended_tags) AS tag
-            WHERE s.profile_id=1 AND s.period_start=$1::date
-        )", period);
-        auto uncovered = tagsFrom(tags);
-        for (const auto &tag : covered) {
-            uncovered.erase(tag.asString());
-        }
+        const auto topics = practiceTopics(tx, period);
         const int target = recommendRating(tx);
-        const auto rows = tx.execSqlSync(R"(
-            WITH recommended AS (
-                SELECT i.problem_id, bool_or(s.period_start=$1::date) AS repeated,
-                       coalesce(floor(extract(epoch FROM max(s.recommended_at)))::bigint,0) AS last
-                FROM practice_items i JOIN practice_sessions s ON s.id=i.session_id
-                WHERE s.profile_id=1 GROUP BY i.problem_id
-            )
-            SELECT p.id,p.contest_id,p.problem_index,p.rating,to_jsonb(p.tags) AS tags,
-                   EXISTS (SELECT 1 FROM submissions x WHERE x.profile_id=1 AND x.problem_id=p.id) AS tried,
-                   coalesce(r.repeated,false) AS repeated,coalesce(r.last,0) AS last
-            FROM problems p LEFT JOIN recommended r ON r.problem_id=p.id
-            JOIN coverage_periods c ON c.profile_id=1 AND c.starts_on=$1::date
-            WHERE p.in_catalog AND p.rating>=800 AND p.tags && c.target_tags AND NOT EXISTS (
-                SELECT 1 FROM submissions x WHERE x.profile_id=1 AND x.problem_id=p.id AND x.verdict='OK'
-            )
-        )", period);
-        std::vector<practice::Candidate> candidates;
-        for (const auto &row : rows) {
-            candidates.push_back({row["id"].as<std::int64_t>(), row["contest_id"].as<std::int64_t>(),
-                row["problem_index"].as<std::string>(), row["rating"].as<int>(),
-                tagsFrom(decodeJson(row["tags"].as<std::string>())), row["tried"].as<bool>(),
-                row["repeated"].as<bool>(), row["last"].as<std::int64_t>()});
-        }
-        const auto selection = practice::chooseFour(std::move(candidates), target,
-                                                     std::move(uncovered), focusNotes(tx));
+        const auto selection = practice::chooseFour(practiceCandidates(tx, period, topics, target), target,
+                                                    uncoveredTopics(tx, period, topics), focusNotes(tx));
         if (selection.problems.size() != 4) {
             throw ApiError(409, "题库中还有 " + std::to_string(selection.problems.size()) +
                                 " 道可选题，需要至少 4 道");
         }
         const auto id = tx.execSqlSync(R"(
             INSERT INTO practice_sessions(profile_id,period_start,target_rating,rule_version,recommended_at)
-            VALUES (1,$1::date,$2,2,CURRENT_TIMESTAMP) RETURNING id
+            VALUES (1,$1::date,$2,6,CURRENT_TIMESTAMP) RETURNING id
         )", period, target)[0][0].as<std::int64_t>();
         int position = 0;
         for (const auto &pick : selection.problems) {
             ++position;
             const auto topic = position == 1 ? selection.focus.topic : std::string{};
+            const auto skill = position == 1 && selection.matchedSkill ? selection.focus.skill : std::string{};
             tx.execSqlSync(R"(
-                INSERT INTO practice_items(session_id,position,problem_id,recommended_rating,recommended_tags,focus_topic)
-                SELECT $1,$2::integer,id,rating,tags,nullif($4::text,'') FROM problems WHERE id=$3
-            )", id, position, pick.id, topic);
+                INSERT INTO practice_items(session_id,position,problem_id,recommended_rating,recommended_tags,
+                                           focus_topic,focus_skill,coverage_topic)
+                SELECT $1,$2::integer,id,rating,tags,nullif($4::text,''),nullif($5::text,''),nullif($6::text,'')
+                FROM problems WHERE id=$3
+            )", id, position, pick.id, topic, skill, pick.coverageTopic);
         }
         if (!selection.focus.topic.empty()) {
             tx.execSqlSync(R"(
                 UPDATE practice_items SET reflection_used_at=clock_timestamp()
                 WHERE session_id=$1 AND position=$2::integer
             )", selection.focus.session, selection.focus.position);
+            if (selection.focus.diagnosisRun) {
+                tx.execSqlSync(R"(
+                    UPDATE diagnostic_memory SET variant_session_id=$1,variant_position=1
+                    WHERE run_id=$2 AND profile_id=1
+                )", id, selection.focus.diagnosisRun);
+            }
         }
         return id;
     });
     return practiceSession(db, sessionId);
+}
+
+void addPracticePreviews(Database &db, JsonValue &history) {
+    const auto pending = [](const JsonValue &entry) { return entry["variantStatus"].asString() == "unassigned"; };
+    if (std::none_of(history.begin(), history.end(), pending)) return;
+    const auto notes = focusNotes(db);
+    const auto findNote = [&](const JsonValue &entry) {
+        return std::find_if(notes.begin(), notes.end(), [&](const practice::FocusNote &note) {
+            return note.diagnosisRun == entry["runId"].asInt64();
+        });
+    };
+    if (std::none_of(history.begin(), history.end(), [&](const JsonValue &entry) {
+        return pending(entry) && findNote(entry) != notes.end();
+    })) return;
+
+    const auto rows = db.execSqlSync(std::string("SELECT ") + periodStart + " FROM profiles WHERE id=1");
+    if (rows.empty()) return;
+    const auto period = rows[0][0].as<std::string>();
+    const auto topics = practiceTopics(db, period);
+    const auto uncovered = uncoveredTopics(db, period, topics);
+    const int target = recommendRating(db);
+    const auto candidates = practiceCandidates(db, period, topics, target);
+    for (auto &entry : history) {
+        if (!pending(entry)) continue;
+        const auto note = findNote(entry);
+        if (note == notes.end()) continue;
+        auto &preview = entry["preview"];
+        if (const auto match = practice::findFocusMatch(candidates, target, uncovered, {*note})) {
+            const auto &candidate = candidates[match->candidate];
+            preview["contest"] = Json::Int64(candidate.contest);
+            preview["index"] = candidate.index;
+            preview["title"] = candidate.title;
+            preview["rating"] = candidate.rating;
+            preview["matchedSkill"] = match->matchedSkill;
+            if (match->matchedSkill && note->exactMatchOnly) {
+                preview["commonMistake"] = queryJson(db, R"(
+                    SELECT to_jsonb(common_mistake) FROM problem_skills
+                    WHERE contest_id=$1 AND problem_index=$2 AND skill_key=$3
+                )", candidate.contest, candidate.index, note->skill);
+            }
+        }
+    }
 }
 
 void applyPracticeResults(Database &tx) {
@@ -331,6 +436,26 @@ void applyPracticeResults(Database &tx) {
               AND i.skipped_at IS NULL
         )
     )");
+}
+
+void savePracticeReflection(Database &tx, std::int64_t sessionId, int position,
+                            const std::string &reflection) {
+    if (reflection.size() > 8000 || reflection.find('\0') != std::string::npos) {
+        throw ApiError(400, "每题想法最多 2000 字");
+    }
+    const auto saved = tx.execSqlSync(R"(
+        UPDATE practice_items SET reflection=$3::text,
+            reflection_updated_at=CASE
+                WHEN reflection=$3::text THEN reflection_updated_at
+                WHEN $3::text ~ '[^[:space:]]' THEN clock_timestamp()
+            END,
+            reflection_used_at=CASE WHEN reflection=$3::text THEN reflection_used_at END
+        WHERE session_id=$1 AND position=$2::integer AND char_length($3::text)<=2000
+        RETURNING position
+    )", sessionId, position, reflection);
+    if (saved.empty()) {
+        throw ApiError(400, "每题想法最多 2000 字");
+    }
 }
 
 JsonValue updatePractice(Database &db, std::int64_t sessionId, int position,
@@ -364,22 +489,7 @@ JsonValue updatePractice(Database &db, std::int64_t sessionId, int position,
         const bool canPractice = open && !items[0]["accepted"].as<bool>();
         const bool skipped = items[0]["skipped"].as<bool>();
         if (action == "reflection") {
-            if (reflection.size() > 8000 || reflection.find('\0') != std::string::npos) {
-                throw ApiError(400, "每题想法最多 2000 字");
-            }
-            const auto saved = tx.execSqlSync(R"(
-                UPDATE practice_items SET reflection=$3::text,
-                    reflection_updated_at=CASE
-                        WHEN reflection=$3::text THEN reflection_updated_at
-                        WHEN $3::text ~ '[^[:space:]]' THEN clock_timestamp()
-                    END,
-                    reflection_used_at=CASE WHEN reflection=$3::text THEN reflection_used_at END
-                WHERE session_id=$1 AND position=$2::integer AND char_length($3::text)<=2000
-                RETURNING position
-            )", sessionId, position, reflection);
-            if (saved.empty()) {
-                throw ApiError(400, "每题想法最多 2000 字");
-            }
+            savePracticeReflection(tx, sessionId, position, reflection);
         } else if (action == "skip" || action == "undoSkip") {
             if (!canPractice) {
                 throw ApiError(409, "此题练习已结束");
