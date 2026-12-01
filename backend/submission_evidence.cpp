@@ -1,7 +1,7 @@
 #include "submission_evidence.h"
 
 #include <algorithm>
-#include <set>
+#include <iterator>
 #include <sstream>
 #include <drogon/utils/Utilities.h>
 
@@ -32,9 +32,6 @@ std::string utf8Prefix(const std::string &text, std::size_t bytes) {
 namespace {
 
 struct Diff {
-    std::size_t before;
-    std::size_t after;
-    int edits;
     std::string text;
     bool truncated;
 };
@@ -53,9 +50,9 @@ bool usable(const SubmissionVersion &version) {
     return !version.source.empty() && version.source.find('\0') == std::string::npos;
 }
 
-Diff compare(const std::vector<SubmissionVersion> &versions, std::size_t after) {
-    const auto left = lines(versions[after - 1].source);
-    const auto right = lines(versions[after].source);
+Diff compare(const SubmissionVersion &before, const SubmissionVersion &after) {
+    const auto left = lines(before.source);
+    const auto right = lines(after.source);
     std::size_t start = 0;
     while (start < left.size() && start < right.size() && left[start] == right[start]) ++start;
     auto leftEnd = left.size();
@@ -75,22 +72,29 @@ Diff compare(const std::vector<SubmissionVersion> &versions, std::size_t after) 
         }
     }
     std::string patch;
-    if (start > 0 && (ln || rn)) patch = "  " + left[start - 1] + '\n';
+    if (start > 0 && (ln || rn)) patch = "  " + utf8Prefix(left[start - 1], 150) + '\n';
+    constexpr std::size_t patchLimit = 4200;
+    bool clippedLine = false;
+    const auto appendLine = [&](const char *prefix, const std::string &line) {
+        const auto quote = utf8Prefix(line, patchLimit - patch.size() - 3);
+        clippedLine = quote.size() < line.size();
+        patch += prefix + quote + '\n';
+    };
     int changes = 0;
-    for (std::size_t i = 0, j = 0; (i < ln || j < rn) && patch.size() < 4200;) {
+    for (std::size_t i = 0, j = 0; (i < ln || j < rn) && patch.size() + 3 < patchLimit;) {
         if (i < ln && j < rn && left[start+i] == right[start+j]) {
             ++i;
             ++j;
         } else if (j == rn || (i < ln && lcs[i+1][j] >= lcs[i][j+1])) {
-            patch += "- " + left[start+i++] + '\n';
+            appendLine("- ", left[start+i++]);
             ++changes;
         } else {
-            patch += "+ " + right[start+j++] + '\n';
+            appendLine("+ ", right[start+j++]);
             ++changes;
         }
     }
-    return {after - 1, after, changes, std::move(patch),
-            ln < leftEnd - start || rn < rightEnd - start || changes < static_cast<int>(ln + rn - 2*lcs[0][0])};
+    return {std::move(patch), clippedLine || ln < leftEnd - start || rn < rightEnd - start ||
+            changes < static_cast<int>(ln + rn - 2*lcs[0][0])};
 }
 
 JsonValue row(const SubmissionVersion &version) {
@@ -99,7 +103,7 @@ JsonValue row(const SubmissionVersion &version) {
     value["time"] = Json::Int64(version.time);
     value["verdict"] = version.verdict.empty() ? JsonValue() : JsonValue(version.verdict);
     value["language"] = version.language;
-    value["hasSource"] = !version.source.empty();
+    value["hasSource"] = usable(version);
     return value;
 }
 
@@ -136,104 +140,75 @@ JsonValue sourceSnapshot(const SubmissionVersion &version) {
 
 }  // namespace
 
-JsonValue submissionEvidence(const std::vector<SubmissionVersion> &versions) {
+JsonValue submissionEvidence(const std::vector<SubmissionVersion> &versions, SubmissionEvidenceScope scope) {
     JsonValue result(Json::objectValue);
-    result["total"] = Json::UInt64(versions.size());
-    result["withSource"] = Json::UInt64(std::count_if(versions.begin(), versions.end(),
-        [](const SubmissionVersion &version) { return !version.source.empty(); }));
-    JsonValue timeline(Json::arrayValue);
-    JsonValue excerpts(Json::arrayValue);
-    JsonValue diffs(Json::arrayValue);
     const auto ac = std::find_if(versions.begin(), versions.end(),
         [](const SubmissionVersion &version) { return version.verdict == "OK"; });
-    const auto acIndex = static_cast<std::size_t>(std::distance(versions.begin(), ac));
     result["firstAccepted"] = ac == versions.end() ? JsonValue() : JsonValue(ac->id);
-    const auto first = std::find_if(versions.begin(), versions.end(),
-        [](const SubmissionVersion &version) { return usable(version); });
-    const auto firstIndex = static_cast<std::size_t>(std::distance(versions.begin(), first));
-    std::vector<Diff> comparisons;
-    const auto end = ac == versions.end() ? versions.size() : acIndex + 1;
-    for (std::size_t index = 1; index < end; ++index) {
-        if (index > 8 && index + 24 < end) continue;
-        const auto &a = versions[index-1];
-        const auto &b = versions[index];
-        if (a.language == b.language && usable(a) && usable(b) && a.source != b.source) {
-            auto change = compare(versions, index);
-            if (change.edits) comparisons.push_back(std::move(change));
-        }
-    }
-    std::set<std::size_t> selected;
-    int citationIndex = 0;
+    const bool forModel = scope == SubmissionEvidenceScope::model;
+    const auto end = forModel && ac != versions.end() ? std::next(ac) : versions.end();
+    const auto versionCount = static_cast<std::size_t>(std::distance(versions.begin(), end));
+    result["total"] = Json::UInt64(versionCount);
+    result["withSource"] = Json::UInt64(std::count_if(versions.begin(), end, usable));
+    JsonValue timeline(Json::arrayValue);
+    JsonValue diffs(Json::arrayValue);
+    std::size_t citationIndex = 0;
     bool comparable = false;
-    if (!comparisons.empty()) {
-        const auto biggest = std::max_element(comparisons.begin(), comparisons.end(),
-            [](const Diff &a, const Diff &b) { return a.edits < b.edits; });
-        std::vector<const Diff *> important{&comparisons.back()};
-        if (&*biggest != important.front()) important.insert(important.begin(), &*biggest);
-        for (const auto *change : important) {
-            selected.insert(change->before);
-            selected.insert(change->after);
-            JsonValue diff(Json::objectValue);
-            diff["before"] = versions[change->before].id;
-            diff["after"] = versions[change->after].id;
-            diff["diff"] = utf8Prefix(change->text, important.size() > 1 ? 730 : 1450);
-            diff["truncated"] = change->truncated || diff["diff"].asString().size() < change->text.size();
-            diff["citations"] = JsonValue(Json::arrayValue);
-            std::istringstream patch(diff["diff"].asString());
-            bool removed = false;
-            bool added = false;
-            for (std::string line; std::getline(patch, line) && diff["citations"].size() < 10;) {
-                if (line.size() < 3 || line[1] != ' ' || (line[0] != '-' && line[0] != '+')) continue;
-                const auto quote = utf8Prefix(line.substr(2), 150);
-                if (quote.find_first_not_of(" \t") == std::string::npos) continue;
-                JsonValue citation(Json::objectValue);
-                citation["ref"] = "C" + std::to_string(++citationIndex);
-                citation["side"] = line.substr(0, 1);
-                citation["submissionId"] = line[0] == '-' ? diff["before"] : diff["after"];
-                citation["quote"] = quote;
-                diff["citations"].append(std::move(citation));
-                removed = removed || line[0] == '-';
-                added = added || line[0] == '+';
-            }
-            comparable = comparable || (removed && added);
-            diffs.append(std::move(diff));
+    for (std::size_t index = 1; index < versionCount; ++index) {
+        const auto &before = versions[index - 1];
+        const auto &after = versions[index];
+        if (before.language != after.language || !usable(before) || !usable(after) || before.source == after.source) continue;
+        const auto change = compare(before, after);
+        if (change.text.empty()) continue;
+
+        JsonValue diff(Json::objectValue);
+        diff["before"] = before.id;
+        diff["after"] = after.id;
+        diff["diff"] = change.text;
+        diff["truncated"] = change.truncated;
+        auto &citations = diff["citations"];
+        citations = JsonValue(Json::arrayValue);
+        std::istringstream patch(change.text);
+        int removed = 0;
+        int added = 0;
+        for (std::string line; std::getline(patch, line);) {
+            if (line.size() < 3 || (line[0] != '-' && line[0] != '+')) continue;
+            auto &count = line[0] == '-' ? removed : added;
+            if (count >= 5) continue;
+            const auto quote = utf8Prefix(line.substr(2), 150);
+            if (quote.find_first_not_of(" \t") == std::string::npos) continue;
+            ++count;
+            JsonValue citation(Json::objectValue);
+            citation["ref"] = "C" + std::to_string(++citationIndex);
+            citation["side"] = line.substr(0, 1);
+            citation["submissionId"] = line[0] == '-' ? before.id : after.id;
+            citation["quote"] = quote;
+            citations.append(std::move(citation));
         }
+        comparable = comparable || !citations.empty();
+        diffs.append(std::move(diff));
     }
     result["hasComparableDiff"] = comparable;
     if (!comparable) {
-        auto source = std::find_if(versions.rbegin(), versions.rend(), [](const SubmissionVersion &version) {
-            return version.verdict == "OK" && usable(version);
-        });
-        if (source == versions.rend()) source = std::find_if(versions.rbegin(), versions.rend(), usable);
-        if (source != versions.rend()) {
+        const SubmissionVersion *source = nullptr;
+        if (forModel) {
+            if (!versions.empty() && usable(versions.front())) source = &versions.front();
+        } else {
+            auto latest = std::find_if(versions.rbegin(), versions.rend(), [](const SubmissionVersion &version) {
+                return version.verdict == "OK" && usable(version);
+            });
+            if (latest == versions.rend()) latest = std::find_if(versions.rbegin(), versions.rend(), usable);
+            if (latest != versions.rend()) source = &*latest;
+        }
+        if (source) {
             auto snapshot = sourceSnapshot(*source);
             if (!snapshot["citations"].empty()) {
-                selected.insert(static_cast<std::size_t>(std::distance(versions.begin(), source.base()) - 1));
                 result["sourceSnapshot"] = std::move(snapshot);
             }
         }
     }
-    for (const auto index : {firstIndex, acIndex}) {
-        if (index < versions.size() && usable(versions[index]) &&
-            (excerpts.empty() || excerpts[0]["id"].asString() != versions[index].id)) {
-            selected.insert(index);
-            JsonValue entry(Json::objectValue);
-            entry["id"] = versions[index].id;
-            entry["role"] = index == acIndex ? "firstAccepted" :
-                (index == 0 ? "firstSubmission" : "earliestAvailableSource");
-            entry["excerpt"] = utf8Prefix(versions[index].source, 350);
-            entry["truncated"] = entry["excerpt"].asString().size() < versions[index].source.size();
-            excerpts.append(std::move(entry));
-        }
-    }
-    if (ac != versions.end()) selected.insert(acIndex);
-    for (std::size_t index = 0; index < versions.size(); ++index) {
-        if (index < 3 || index + 5 >= versions.size() || selected.count(index)) {
-            timeline.append(row(versions[index]));
-        }
-    }
+    for (auto version = versions.begin(); version != end; ++version) timeline.append(row(*version));
     result["timeline"] = std::move(timeline);
-    result["sourceExcerpts"] = std::move(excerpts);
     result["adjacentDiffs"] = std::move(diffs);
     return result;
 }

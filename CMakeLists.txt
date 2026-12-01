@@ -10,6 +10,8 @@ find_package(OpenSSL REQUIRED)
 add_executable(cf_guide
     backend/main.cpp
     backend/analysis.cpp
+    backend/review_model.cpp
+    backend/local_model_process.cpp
     backend/problem_statement.cpp
     backend/source_auth.cpp
     backend/submission_evidence.cpp
@@ -20,7 +22,7 @@ add_executable(cf_guide
 )
 target_link_libraries(cf_guide PRIVATE Drogon::Drogon OpenSSL::Crypto)
 if(MSVC)
-    target_link_libraries(cf_guide PRIVATE crypt32)
+    target_link_libraries(cf_guide PRIVATE crypt32 ws2_32)
     target_compile_definitions(cf_guide PRIVATE NOMINMAX)
     target_compile_options(cf_guide PRIVATE /utf-8 /W4)
 endif()

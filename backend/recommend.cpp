@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <tuple>
+#include <utility>
 
 namespace practice {
 
@@ -41,17 +42,19 @@ int targetRating(int rating, const std::vector<Performance> &recent) {
 
 std::optional<FocusMatch> findFocusMatch(const std::vector<Candidate> &candidates, int target,
                                         const std::set<std::string> &uncovered, const std::vector<FocusNote> &notes) {
-    for (const bool matchSkill : {true, false}) {
+    for (const auto &[lowerPriority,matchSkill] : {std::pair{false,true}, std::pair{false,false},
+                                                    std::pair{true,true}, std::pair{true,false}}) {
         for (const int window : {preferredRatingWindow, maxRatingWindow}) {
             for (std::size_t index = 0; index < notes.size(); ++index) {
                 const auto &note = notes[index];
-                if (matchSkill ? note.skill.empty() : note.exactMatchOnly) continue;
+                if (note.lowerPriority != lowerPriority || (matchSkill ? note.skill.empty() : note.exactMatchOnly)) continue;
                 auto best = candidates.size();
                 for (std::size_t i = 0; i < candidates.size(); ++i) {
                     const auto &candidate = candidates[i];
                     const bool matches = matchSkill ? candidate.skills.count(note.skill) != 0
                                                    : candidate.tags.count(note.topic) != 0;
                     if (matches && candidate.id != note.problem && !candidate.repeated &&
+                        note.previousVariants.count(candidate.id) == 0 &&
                         std::abs(candidate.rating - target) <= window &&
                         (best == candidates.size() ||
                          score(candidate, target, uncovered) < score(candidates[best], target, uncovered))) {

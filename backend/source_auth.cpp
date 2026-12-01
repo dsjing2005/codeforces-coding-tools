@@ -1,4 +1,5 @@
 #include "source_auth.h"
+#include "credential_protection.h"
 
 #include <chrono>
 #include <map>
@@ -6,26 +7,10 @@
 #include <drogon/utils/Utilities.h>
 #include <openssl/rand.h>
 #include <openssl/sha.h>
-#include <windows.h>
-#include <wincrypt.h>
 
 namespace {
 
-std::string protect(const std::string &data, bool encrypt) {
-    DATA_BLOB input{static_cast<DWORD>(data.size()),
-                    reinterpret_cast<BYTE *>(const_cast<char *>(data.data()))};
-    DATA_BLOB output{};
-    const bool success = encrypt
-        ? CryptProtectData(&input, L"CF Guide", nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &output)
-        : CryptUnprotectData(&input, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &output);
-    if (!success) {
-        throw ApiError(503, "本机凭据加解密失败，请重新授权源码同步");
-    }
-    std::string result(reinterpret_cast<char *>(output.pbData), output.cbData);
-    SecureZeroMemory(output.pbData, output.cbData);
-    LocalFree(output.pbData);
-    return result;
-}
+constexpr auto credentialError = "本机凭据加解密失败，请重新授权源码同步";
 
 std::string hex(const unsigned char *data, std::size_t count) {
     static constexpr char digits[] = "0123456789abcdef";
@@ -52,7 +37,7 @@ void authorizeSources(Database &db, const SourceCredentials &credentials) {
     JsonValue value(Json::objectValue);
     value["key"] = credentials.key;
     value["secret"] = credentials.secret;
-    const auto encrypted = drogon::utils::base64Encode(protect(encodeJson(value), true));
+    const auto encrypted = drogon::utils::base64Encode(protectCredential(encodeJson(value), true, credentialError));
     const auto result = db.execSqlSync(R"(
         INSERT INTO source_authorizations(profile_id,encrypted_credentials)
         SELECT id,$1 FROM profiles WHERE id=1
@@ -68,7 +53,7 @@ SourceCredentials sourceCredentials(Database &db) {
     const auto rows = db.execSqlSync("SELECT encrypted_credentials FROM source_authorizations WHERE profile_id=1");
     if (rows.empty()) return {};
     const auto text = drogon::utils::base64Decode(rows[0][0].as<std::string>());
-    const auto value = decodeJson(protect(text, false));
+    const auto value = decodeJson(protectCredential(text, false, credentialError));
     return {value["key"].asString(), value["secret"].asString()};
 }
 

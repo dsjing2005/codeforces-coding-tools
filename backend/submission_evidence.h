@@ -12,6 +12,8 @@ struct SubmissionVersion {
     std::string source;
 };
 
+enum class SubmissionEvidenceScope { fullHistory, model };
+
 std::vector<SubmissionVersion> get_problem_submission_sources(Database &db, std::int64_t problemId);
 std::string utf8Prefix(const std::string &text, std::size_t bytes);
-JsonValue submissionEvidence(const std::vector<SubmissionVersion> &versions);
+JsonValue submissionEvidence(const std::vector<SubmissionVersion> &versions, SubmissionEvidenceScope scope);

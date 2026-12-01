@@ -33,9 +33,6 @@ $apiError = Join-Path $logs 'backend.err.log'
 $backendExe = Join-Path $root 'build/backend/Release/cf_guide.exe'
 $webRoot = Join-Path $root 'frontend/dist'
 $pidFile = Join-Path $DataDir 'backend.pid'
-$modelPidFile = Join-Path $DataDir 'model.pid'
-$modelExe = Join-Path $root 'tools/llama.cpp/llama-server.exe'
-$modelWeights = Join-Path $root 'data/models/Qwen3.5-4B-Q4_K_M.gguf'
 $identityFile = Join-Path $DataDir 'instance-id'
 $passwordFile = Join-Path $DataDir 'db-password'
 $ownerFile = Join-Path $DataDir 'launcher.token'
@@ -62,17 +59,6 @@ function Get-OwnedBackend([string]$Identity) {
     }
 }
 
-function Get-OwnedModel([int]$Port = 0) {
-    if (-not (Test-Path -LiteralPath $modelPidFile)) { return }
-    try {
-        $record = Get-Content -Raw -LiteralPath $modelPidFile | ConvertFrom-Json
-        if (($Port -ne 0 -and $record.port -ne $Port) -or $record.id -le 0) { return }
-        $running = Get-Process -Id $record.id -ErrorAction SilentlyContinue
-        if ($running -and $running.Path -eq $modelExe -and
-            $running.StartTime.ToUniversalTime().Ticks.ToString() -eq $record.started) { $running }
-    } catch {}
-}
-
 function Get-LauncherChild([string]$Executable, [string]$ArgumentPattern) {
     if (-not $WatchToken -or $LauncherPid -le 0 -or $LaunchTime -le 0) { return }
     $name = Split-Path -Leaf $Executable
@@ -85,10 +71,8 @@ function Get-LauncherChild([string]$Executable, [string]$ArgumentPattern) {
 }
 
 function Stop-Project([string]$Identity) {
-    # The window can close between starting llama-server and writing model.pid.
-    $modelArguments = '\s--port\s+' + $ModelPort + '\s+--alias\s+qwen-feedback\s'
-    $services = @(Get-OwnedBackend $Identity) + @(Get-OwnedModel) + @(Get-LauncherChild $modelExe $modelArguments)
-    foreach ($service in $services | Sort-Object Id -Unique) {
+    # The backend's job object releases the llama-server it owns when the backend exits.
+    foreach ($service in Get-OwnedBackend $Identity) {
         if ($service.HasExited) { continue }
         Stop-Process -InputObject $service
         if (-not $service.WaitForExit(5000)) { throw "Could not stop project process $($service.ProcessName)." }
@@ -104,31 +88,10 @@ function Stop-Project([string]$Identity) {
             if ($LASTEXITCODE -ne 0) { throw "Could not stop PostgreSQL. See $dbLog" }
         }
     }
-    foreach ($record in $pidFile, $modelPidFile, $ownerFile) {
+    foreach ($record in $pidFile, $ownerFile) {
         if (Test-Path -LiteralPath $record) { Remove-Item -LiteralPath $record }
     }
     Write-Output 'Codeforces Practice Guide stopped.'
-}
-
-function Start-LocalModel([int]$Port) {
-    if (-not (Test-Path -LiteralPath $modelExe) -or -not (Test-Path -LiteralPath $modelWeights)) { return }
-    if (Get-OwnedModel $Port) { return }
-    try {
-        $existing = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/v1/models" -TimeoutSec 2
-        if ($existing.data.id -contains 'qwen-feedback') { return }
-    } catch {}
-    try {
-        Assert-PortFree $Port
-        $modelArguments = '-m "{0}" --host 127.0.0.1 --port {1} --alias qwen-feedback -c 4096 -np 1 -ngl 99 -b 512 -ub 256 --no-webui --reasoning off' -f $modelWeights,$Port
-        $model = Start-Process -FilePath $modelExe -ArgumentList $modelArguments -WindowStyle Hidden -PassThru -WorkingDirectory (Split-Path $modelExe -Parent) -RedirectStandardOutput (Join-Path $logs 'model.out.log') -RedirectStandardError (Join-Path $logs 'model.err.log')
-        @{
-            id = $model.Id
-            port = $Port
-            started = $model.StartTime.ToUniversalTime().Ticks.ToString()
-        } | ConvertTo-Json -Compress | Set-Content -LiteralPath $modelPidFile -Encoding ascii
-    } catch {
-        Write-Warning "Local model could not be started on port $Port. See $logs"
-    }
 }
 
 if (-not (Test-Path -LiteralPath $pgCtl)) { throw 'PostgreSQL is missing from tools/postgresql/.' }
@@ -245,7 +208,16 @@ try {
             RedirectStandardOutput = $apiOut
             RedirectStandardError = $apiError
         }
-        $process = Start-Process @processOptions
+        $previousModelRoot = $env:CF_LOCAL_MODEL_ROOT
+        $previousModelLogs = $env:CF_LOCAL_MODEL_LOG_DIR
+        try {
+            $env:CF_LOCAL_MODEL_ROOT = $root
+            $env:CF_LOCAL_MODEL_LOG_DIR = $logs
+            $process = Start-Process @processOptions
+        } finally {
+            $env:CF_LOCAL_MODEL_ROOT = $previousModelRoot
+            $env:CF_LOCAL_MODEL_LOG_DIR = $previousModelLogs
+        }
         $process.Id | Set-Content -LiteralPath $pidFile -Encoding ascii
         $deadline = [DateTime]::UtcNow.AddSeconds(25)
         do {
@@ -256,8 +228,6 @@ try {
         if (-not $health -or $health.instance -ne $identity) { throw "Backend did not become ready. See $apiOut and $apiError" }
     }
 
-    $activeModelPort = if ($health.modelPort) { $health.modelPort } else { $ModelPort }
-    Start-LocalModel $activeModelPort
     Write-Output "Codeforces Practice Guide: $url"
     if (-not $NoBrowser) { Start-Process $url }
     if ($process) {

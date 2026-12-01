@@ -41,6 +41,8 @@ struct FocusNote {
     std::int64_t diagnosisRun;
     std::string skill;
     bool exactMatchOnly = false;
+    bool lowerPriority = false;
+    std::set<std::int64_t> previousVariants{};
 };
 
 struct Selection {

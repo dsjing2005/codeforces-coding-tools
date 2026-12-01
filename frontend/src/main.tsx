@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState, type FormEvent } from "react"
 import { createRoot } from "react-dom/client";
 import { call } from "./api";
 import { Contests } from "./Contests";
-import { Review, SourceAuthorization } from "./Review";
+import { ModelSettings, Review, SourceAuthorization, type ModelSelection, type ReviewModel } from "./Review";
 import "./style.css";
 
 type Scope = "profile" | "rating" | "catalog" | "submissions" | "sources";
@@ -27,6 +27,8 @@ type SyncState = {
 type Topic = { name: string; covered: boolean; available: "near" | "far" | "none" };
 type Dashboard = {
   sourceConfigured: boolean;
+  reviewModel: ReviewModel;
+  reviewModelName: string;
   profile: { handle: string; rating: number | null; maxRating: number | null } | null;
   ready: boolean; job: { running: boolean; error: string };
   coverage: { start: string; end: string; topics: Topic[] } | null;
@@ -109,8 +111,9 @@ function SyncPanel({ data }: { data: Dashboard }) {
   </section>;
 }
 
-function PracticeList({ session, takenAt, now, busy, onAction, notificationPermission, enableNotification }: {
+function PracticeList({ session, takenAt, now, busy, onAction, notificationPermission, enableNotification, reviewModel }: {
   session: Session; takenAt: number; now: number; busy: boolean;
+  reviewModel: ModelSelection;
   onAction: (action: string, position?: number) => Promise<boolean>;
   notificationPermission: NotificationPermission | "unavailable";
   enableNotification: () => void;
@@ -169,7 +172,7 @@ function PracticeList({ session, takenAt, now, busy, onAction, notificationPermi
               {item.skipped ? "撤销跳过" : "跳过此题"}</button>}
           </div>
         </div>
-        <Review id={session.id} position={item.position} contest={item.contest} />
+        <Review id={session.id} position={item.position} contest={item.contest} nextModel={reviewModel} />
       </article>;
     })}
   </section>;
@@ -392,6 +395,7 @@ function App() {
                       onClick={() => void action("/api/practice", {})}>开始刷题</button>}
                 </section>
                 {session && <PracticeList key={session.id} session={session} takenAt={takenAt} now={now} busy={busy}
+                  reviewModel={{ source: data.reviewModel, name: data.reviewModelName }}
                   notificationPermission={notificationPermission} enableNotification={() => void enableNotification()}
                   onAction={(step, position) =>
                     action("/api/practice/action", { id: session.id, action: step, position })} />}
@@ -402,6 +406,9 @@ function App() {
             {data.profile && <SyncPanel data={data} />}
             {data.profile && <SourceAuthorization configured={data.sourceConfigured}
               onAuthorize={(key, secret) => action("/api/sources", { key, secret })} />}
+            <ModelSettings model={{ source: data.reviewModel, name: data.reviewModelName }} busy={busy}
+              onBind={(key) => action("/api/review-model", { action: "bind", key })}
+              onUnbind={() => action("/api/review-model", { action: "unbind" })} />
           </aside>
         </div>}
     </main>

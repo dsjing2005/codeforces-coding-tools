@@ -66,11 +66,15 @@ void route(const std::string &path, drogon::HttpMethod method,
         }, {method});
 }
 
-std::int64_t parseSession(const std::string &id) {
+std::int64_t parseId(const std::string &id, const char *error) {
     if (id.empty() || id.size() > 18 || id.find_first_not_of("0123456789") != std::string::npos) {
-        throw ApiError(400, "无效的练习组编号");
+        throw ApiError(400, error);
     }
     return std::stoll(id);
+}
+
+std::int64_t parseSession(const std::string &id) {
+    return parseId(id, "无效的练习组编号");
 }
 
 int parsePosition(const std::string &position) {
@@ -122,7 +126,21 @@ int main(int argc, char **argv) {
             auto body = dashboard(*database);
             body["job"] = sync.progress();
             body["sourceConfigured"] = sourceAuthorizationConfigured(*database);
+            const bool cloud = analysis.deepSeekConfigured();
+            body["reviewModel"] = cloud ? "deepseek" : "local";
+            body["reviewModelName"] = cloud ? deepSeekReviewModel : localReviewModel;
             return body;
+        });
+        route("/api/review-model", drogon::Post, work, port, [&](const Request &request) {
+            const auto &body = *request->getJsonObject();
+            if (body["action"] == "bind" && body["key"].isString()) {
+                analysis.bindDeepSeek(body["key"].asString());
+            } else if (body["action"] == "unbind") {
+                analysis.unbindDeepSeek();
+            } else {
+                throw ApiError(400, "无效的复盘模型设置");
+            }
+            return ok();
         });
         route("/api/sources", drogon::Post, work, port, [&](const Request &request) {
             const auto &body = *request->getJsonObject();
@@ -136,6 +154,11 @@ int main(int argc, char **argv) {
         route("/api/review", drogon::Get, work, port, [&](const Request &request) {
             return analysis.status(parseSession(request->getParameter("id")),
                                    parsePosition(request->getParameter("position")));
+        });
+        route("/api/review/source", drogon::Get, work, port, [&](const Request &request) {
+            return analysis.acceptedSource(parseSession(request->getParameter("id")),
+                parsePosition(request->getParameter("position")),
+                parseId(request->getParameter("submission"), "无效的提交编号"));
         });
         route("/api/review", drogon::Post, work, port, [&](const Request &request) {
             const auto &body = *request->getJsonObject();

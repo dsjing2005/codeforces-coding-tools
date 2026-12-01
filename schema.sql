@@ -31,6 +31,11 @@ CREATE TABLE IF NOT EXISTS source_authorizations (
     encrypted_credentials text NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS deepseek_authorization (
+    id smallint PRIMARY KEY DEFAULT 1 CHECK (id = 1),
+    encrypted_key text NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS rating_changes (
     profile_id smallint NOT NULL REFERENCES profiles (id),
     contest_id bigint NOT NULL,
@@ -236,6 +241,21 @@ CREATE TABLE IF NOT EXISTS practice_reviews (
     FOREIGN KEY (session_id, position) REFERENCES practice_items (session_id, position)
 );
 
+ALTER TABLE practice_reviews
+    ADD COLUMN IF NOT EXISTS model_source text CHECK (model_source IN ('local','deepseek')),
+    ADD COLUMN IF NOT EXISTS model_name text,
+    ADD COLUMN IF NOT EXISTS attempt_id bigint NOT NULL DEFAULT 0,
+    ADD COLUMN IF NOT EXISTS cloud_sent_at timestamptz;
+
+ALTER TABLE practice_reviews DROP CONSTRAINT IF EXISTS practice_reviews_state_check;
+ALTER TABLE practice_reviews ADD CONSTRAINT practice_reviews_state_check
+    CHECK (state IN ('queued','running','diagnosis','question','insufficient','failed','cancelled','cloud_unknown'));
+
+-- Model-less pending work predates durable routing. Resuming it locally cannot incur a cloud charge.
+UPDATE practice_reviews SET model_source='local',model_name='qwen-feedback'
+WHERE state IN ('queued','running') AND (model_source IS NULL OR model_name IS NULL)
+  AND cloud_sent_at IS NULL;
+
 CREATE TABLE IF NOT EXISTS practice_review_runs (
     id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     session_id bigint NOT NULL,
@@ -246,6 +266,10 @@ CREATE TABLE IF NOT EXISTS practice_review_runs (
     completed_at timestamptz NOT NULL DEFAULT clock_timestamp(),
     FOREIGN KEY (session_id, position) REFERENCES practice_reviews (session_id, position)
 );
+
+ALTER TABLE practice_review_runs
+    ADD COLUMN IF NOT EXISTS model_source text CHECK (model_source IN ('local','deepseek')),
+    ADD COLUMN IF NOT EXISTS model_name text;
 
 CREATE INDEX IF NOT EXISTS practice_review_runs_by_item
     ON practice_review_runs (session_id, position, id DESC);
@@ -273,6 +297,18 @@ WHERE r.id = m.run_id AND NOT (r.decision ? 'skillKey') AND m.skill_key IS NULL
 CREATE INDEX IF NOT EXISTS diagnostic_memory_by_issue
     ON diagnostic_memory (profile_id, topic, issue_key, run_id DESC);
 
+ALTER TABLE practice_items
+    ADD COLUMN IF NOT EXISTS focus_diagnosis_run_id bigint REFERENCES diagnostic_memory (run_id);
+
+-- Move legacy single-variant links onto the assigned items. Later assignments add new items.
+UPDATE practice_items i SET focus_diagnosis_run_id=m.run_id
+FROM diagnostic_memory m
+WHERE i.session_id=m.variant_session_id AND i.position=m.variant_position
+  AND i.focus_diagnosis_run_id IS NULL;
+
+CREATE INDEX IF NOT EXISTS practice_items_focus_diagnosis
+    ON practice_items (focus_diagnosis_run_id) WHERE focus_diagnosis_run_id IS NOT NULL;
+
 CREATE TABLE IF NOT EXISTS practice_timer_segments (
     id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     session_id bigint NOT NULL,
@@ -297,7 +333,8 @@ SELECT i.session_id, i.position, i.problem_id, i.recommended_rating,
        timer.elapsed_seconds,
        s.ended_at IS NULL AND accepted.submitted_at IS NULL
            AND i.skipped_at IS NULL AND timer.is_running AS is_running,
-       i.reflection, i.skipped_at, i.reminder_ack_at, i.focus_topic, i.focus_skill, i.coverage_topic
+       i.reflection, i.skipped_at, i.reminder_ack_at, i.focus_topic, i.focus_skill, i.coverage_topic,
+       i.focus_diagnosis_run_id
 FROM practice_items i
 JOIN practice_sessions s ON s.id = i.session_id
 LEFT JOIN LATERAL (
@@ -330,5 +367,58 @@ CROSS JOIN LATERAL (
     FROM practice_timer_segments t
     WHERE t.session_id = i.session_id AND t.item_position = i.position
 ) timer;
+
+CREATE OR REPLACE VIEW diagnostic_variants AS
+SELECT m.run_id, m.profile_id, m.problem_id AS origin_problem_id, m.topic, m.skill_key,
+       CASE WHEN m.skill_key IS NULL THEN m.issue_key END AS topic_issue,
+       v.session_id, v.position, v.problem_id AS variant_problem_id, v.focus_skill, v.recommended_at,
+       coalesce(v.accepted_at, v.skipped_at, v.last_attempt_at) AS outcome_at,
+       CASE WHEN v.accepted_at IS NOT NULL THEN 'accepted'
+            WHEN v.skipped_at IS NOT NULL THEN 'skipped'
+            WHEN v.settled>=3 THEN 'blocked'
+            WHEN v.total>0 THEN 'attempted' ELSE 'assigned' END AS outcome
+FROM practice_progress v JOIN diagnostic_memory m ON m.run_id=v.focus_diagnosis_run_id AND m.profile_id=v.profile_id;
+
+CREATE OR REPLACE VIEW diagnostic_follow_ups AS
+WITH all_diagnoses AS (
+    SELECT m.run_id,m.profile_id,m.problem_id,m.topic,m.issue_key,m.skill_key,
+           CASE WHEN m.skill_key IS NULL THEN m.issue_key END AS topic_issue,
+           r.session_id,r.position,r.completed_at,
+           c.state='diagnosis' AND r.reflection=i.reflection AND r.id=(
+               SELECT id FROM practice_review_runs
+               WHERE session_id=r.session_id AND position=r.position ORDER BY id DESC LIMIT 1
+           ) AS is_current
+    FROM diagnostic_memory m JOIN practice_review_runs r ON r.id=m.run_id
+    JOIN practice_reviews c USING (session_id,position)
+    JOIN practice_items i USING (session_id,position)
+), diagnoses AS (
+    SELECT DISTINCT ON (d.profile_id,d.problem_id,d.topic,d.skill_key,d.topic_issue) d.*
+    FROM all_diagnoses d
+    WHERE d.is_current OR EXISTS (
+        SELECT 1 FROM practice_items i WHERE i.focus_diagnosis_run_id=d.run_id
+    )
+    ORDER BY d.profile_id,d.problem_id,d.topic,d.skill_key,d.topic_issue,
+             d.is_current DESC,d.completed_at DESC,d.run_id DESC
+)
+SELECT d.*, v.variant_problem_id, v.focus_skill AS variant_skill, v.outcome, v.outcome_at,
+       history.accepted_variants, history.previous_variants
+FROM diagnoses d
+LEFT JOIN LATERAL (
+    SELECT v.variant_problem_id,v.focus_skill,v.outcome,v.outcome_at
+    FROM diagnostic_variants v
+    WHERE v.profile_id=d.profile_id AND v.origin_problem_id=d.problem_id AND v.topic=d.topic
+      AND v.skill_key IS NOT DISTINCT FROM d.skill_key AND v.topic_issue IS NOT DISTINCT FROM d.topic_issue
+    ORDER BY v.recommended_at DESC,v.session_id DESC,v.position DESC
+    LIMIT 1
+) v ON true
+CROSS JOIN LATERAL (
+    SELECT count(DISTINCT v.variant_problem_id) FILTER (
+               WHERE v.focus_skill=d.skill_key AND v.outcome='accepted') AS accepted_variants,
+           coalesce(jsonb_agg(DISTINCT v.variant_problem_id),'[]'::jsonb) AS previous_variants
+    FROM diagnostic_variants v
+    WHERE v.profile_id=d.profile_id
+      AND (v.skill_key=d.skill_key OR (v.skill_key IS NULL AND d.skill_key IS NULL
+           AND v.origin_problem_id=d.problem_id AND v.topic=d.topic AND v.topic_issue=d.topic_issue))
+) history;
 
 COMMIT;

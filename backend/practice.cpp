@@ -81,32 +81,26 @@ int recommendRating(Database &db) {
 
 std::vector<practice::FocusNote> focusNotes(Database &db) {
     const auto diagnoses = db.execSqlSync(R"(
-        SELECT i.session_id,i.position,i.problem_id,m.topic,m.run_id,coalesce(m.skill_key,'') AS skill,
-               coalesce(k.exact_match_only,false) AS exact_only
-        FROM practice_reviews c
-        JOIN practice_items i ON i.session_id=c.session_id AND i.position=c.position
-        JOIN LATERAL (
-            SELECT id,reflection,completed_at FROM practice_review_runs
-            WHERE session_id=c.session_id AND position=c.position ORDER BY id DESC LIMIT 1
-        ) r ON r.reflection=i.reflection
-        JOIN diagnostic_memory m ON m.run_id=r.id AND m.profile_id=1
-        LEFT JOIN practice_skills k ON k.skill_key=m.skill_key
-        WHERE c.state='diagnosis' AND m.variant_session_id IS NULL
-          AND r.completed_at>=CURRENT_TIMESTAMP-INTERVAL '14 days'
-          AND NOT EXISTS (
-              SELECT 1 FROM diagnostic_memory prev
-                WHERE prev.profile_id=m.profile_id AND prev.problem_id=m.problem_id AND prev.topic=m.topic
-                  AND (prev.skill_key=m.skill_key OR
-                       (prev.skill_key IS NULL AND m.skill_key IS NULL AND prev.issue_key=m.issue_key))
-                  AND prev.variant_session_id IS NOT NULL
-          )
-        ORDER BY r.completed_at DESC,m.run_id DESC
+        SELECT d.session_id,d.position,d.problem_id,d.topic,d.run_id,coalesce(d.skill_key,'') AS skill,
+               coalesce(k.exact_match_only,false) AS exact_only,d.previous_variants,
+               d.accepted_variants>=2 AS lower_priority
+        FROM diagnostic_follow_ups d LEFT JOIN practice_skills k ON k.skill_key=d.skill_key
+        WHERE d.profile_id=1 AND d.is_current
+          AND greatest(d.completed_at,d.outcome_at)>=CURRENT_TIMESTAMP-INTERVAL '14 days'
+          AND (d.outcome IS NULL OR d.outcome IN ('skipped','blocked')
+               OR (d.outcome='accepted' AND d.variant_skill=d.skill_key))
+        ORDER BY greatest(d.completed_at,d.outcome_at) DESC,d.run_id DESC
     )");
     std::vector<practice::FocusNote> notes;
     for (const auto &row : diagnoses) {
-        notes.push_back({row["session_id"].as<std::int64_t>(), row["position"].as<int>(),
+        practice::FocusNote note{row["session_id"].as<std::int64_t>(), row["position"].as<int>(),
             row["problem_id"].as<std::int64_t>(), row["topic"].as<std::string>(),
-            row["run_id"].as<std::int64_t>(), row["skill"].as<std::string>(), row["exact_only"].as<bool>()});
+            row["run_id"].as<std::int64_t>(), row["skill"].as<std::string>(), row["exact_only"].as<bool>(),
+            row["lower_priority"].as<bool>()};
+        for (const auto &id : decodeJson(row["previous_variants"].as<std::string>())) {
+            note.previousVariants.insert(id.asInt64());
+        }
+        notes.push_back(std::move(note));
     }
     const auto rows = db.execSqlSync(R"(
         SELECT i.session_id,i.position,i.problem_id,i.reflection
@@ -349,31 +343,27 @@ JsonValue makePractice(Database &db) {
         }
         const auto id = tx.execSqlSync(R"(
             INSERT INTO practice_sessions(profile_id,period_start,target_rating,rule_version,recommended_at)
-            VALUES (1,$1::date,$2,6,CURRENT_TIMESTAMP) RETURNING id
+            VALUES (1,$1::date,$2,7,CURRENT_TIMESTAMP) RETURNING id
         )", period, target)[0][0].as<std::int64_t>();
         int position = 0;
         for (const auto &pick : selection.problems) {
             ++position;
             const auto topic = position == 1 ? selection.focus.topic : std::string{};
             const auto skill = position == 1 && selection.matchedSkill ? selection.focus.skill : std::string{};
+            const auto diagnosis = position == 1 ? selection.focus.diagnosisRun : 0;
             tx.execSqlSync(R"(
                 INSERT INTO practice_items(session_id,position,problem_id,recommended_rating,recommended_tags,
-                                           focus_topic,focus_skill,coverage_topic)
-                SELECT $1,$2::integer,id,rating,tags,nullif($4::text,''),nullif($5::text,''),nullif($6::text,'')
+                                           focus_topic,focus_skill,coverage_topic,focus_diagnosis_run_id)
+                SELECT $1,$2::integer,id,rating,tags,nullif($4::text,''),nullif($5::text,''),nullif($6::text,''),
+                       nullif($7::bigint,0)
                 FROM problems WHERE id=$3
-            )", id, position, pick.id, topic, skill, pick.coverageTopic);
+            )", id, position, pick.id, topic, skill, pick.coverageTopic, diagnosis);
         }
         if (!selection.focus.topic.empty()) {
             tx.execSqlSync(R"(
                 UPDATE practice_items SET reflection_used_at=clock_timestamp()
                 WHERE session_id=$1 AND position=$2::integer
             )", selection.focus.session, selection.focus.position);
-            if (selection.focus.diagnosisRun) {
-                tx.execSqlSync(R"(
-                    UPDATE diagnostic_memory SET variant_session_id=$1,variant_position=1
-                    WHERE run_id=$2 AND profile_id=1
-                )", id, selection.focus.diagnosisRun);
-            }
         }
         return id;
     });
@@ -381,8 +371,7 @@ JsonValue makePractice(Database &db) {
 }
 
 void addPracticePreviews(Database &db, JsonValue &history) {
-    const auto pending = [](const JsonValue &entry) { return entry["variantStatus"].asString() == "unassigned"; };
-    if (std::none_of(history.begin(), history.end(), pending)) return;
+    if (history.empty()) return;
     const auto notes = focusNotes(db);
     const auto findNote = [&](const JsonValue &entry) {
         return std::find_if(notes.begin(), notes.end(), [&](const practice::FocusNote &note) {
@@ -390,7 +379,7 @@ void addPracticePreviews(Database &db, JsonValue &history) {
         });
     };
     if (std::none_of(history.begin(), history.end(), [&](const JsonValue &entry) {
-        return pending(entry) && findNote(entry) != notes.end();
+        return findNote(entry) != notes.end();
     })) return;
 
     const auto rows = db.execSqlSync(std::string("SELECT ") + periodStart + " FROM profiles WHERE id=1");
@@ -401,9 +390,9 @@ void addPracticePreviews(Database &db, JsonValue &history) {
     const int target = recommendRating(db);
     const auto candidates = practiceCandidates(db, period, topics, target);
     for (auto &entry : history) {
-        if (!pending(entry)) continue;
         const auto note = findNote(entry);
         if (note == notes.end()) continue;
+        if (note->lowerPriority) entry["lowerPriority"] = true;
         auto &preview = entry["preview"];
         if (const auto match = practice::findFocusMatch(candidates, target, uncovered, {*note})) {
             const auto &candidate = candidates[match->candidate];
