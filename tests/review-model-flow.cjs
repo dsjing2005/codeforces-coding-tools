@@ -3,21 +3,22 @@ const assert = require("node:assert/strict");
 const { execFileSync, spawn } = require("node:child_process");
 const fs = require("node:fs");
 const http = require("node:http");
+const net = require("node:net");
 const path = require("node:path");
 const { setTimeout: sleep } = require("node:timers/promises");
 
 const root = path.resolve(__dirname, "..");
 const scratch = fs.mkdtempSync(path.join(root, "build", "review-model-flow-"));
 const pgData = path.join(scratch, "postgres");
-const [webPort, dbPort, fixturePort, lazyPort, conflictPort, timeoutPort] = [19790, 19791, 19792, 19794, 19795, 19796];
+let webPort, dbPort, fixturePort, lazyPort, conflictPort, timeoutPort;
 const pg = (...parts) => path.join(root, "tools", "postgresql", "bin", ...parts);
-const connection = ["-X", "-w", "-qAt", "-h", "127.0.0.1", "-p", dbPort, "-U", "cf_guide", "-d", "postgres",
+const connection = () => ["-X", "-w", "-qAt", "-h", "127.0.0.1", "-p", dbPort, "-U", "cf_guide", "-d", "postgres",
   "-v", "ON_ERROR_STOP=1"];
 const exec = (program, args, options = {}) =>
   execFileSync(program, args.map(String), { cwd: root, windowsHide: true, encoding: "utf8", ...options })?.trim() ?? "";
-const sql = query => exec(pg("psql.exe"), [...connection, "-c", "SET client_min_messages TO WARNING", "-c", query]);
-const migrate = () => exec(pg("psql.exe"), [...connection, "-c", "SET client_min_messages TO WARNING", "-f", path.join(root, "schema.sql")]);
-const [binaryArg, webRootArg] = process.argv.slice(2).filter(argument => argument !== "--with-timeout");
+const sql = query => exec(pg("psql.exe"), [...connection(), "-c", "SET client_min_messages TO WARNING", "-c", query]);
+const migrate = () => exec(pg("psql.exe"), [...connection(), "-c", "SET client_min_messages TO WARNING", "-f", path.join(root, "schema.sql")]);
+const [binaryArg, webRootArg] = process.argv.slice(2).filter(argument => !argument.startsWith("--"));
 const binary = path.resolve(binaryArg ?? path.join(root, "build/backend/Release/cf_guide.exe"));
 const webRoot = path.resolve(webRootArg ?? path.join(root, "frontend/dist"));
 const mockKey = "synthetic-key-for-review-fixture";
@@ -29,6 +30,12 @@ const calls = [];
 const held = new Map();
 const escaped = text => "'" + text.replaceAll("'", "''") + "'";
 let backend, backendLog, postgresStarted = false, blocker;
+let olderSourceAvailable = false;
+const olderSubmission = 971021;
+const sourceOffsets = [];
+const algorithmCases = require("../mcp/codeforces-cases.json");
+const judgedSubmissions = [];
+let problemWorkflow = false;
 
 const json = (response, code, body) => {
   response.writeHead(code, { "Content-Type": "application/json" });
@@ -36,12 +43,50 @@ const json = (response, code, body) => {
 };
 const fixture = http.createServer(async (request, response) => {
   try {
-    const { pathname } = new URL(request.url, "http://localhost");
+    const { pathname, searchParams } = new URL(request.url, "http://localhost");
     if (pathname === "/health") return json(response, 200, { status: "ok" });
     if (pathname === "/v1/models") return json(response, 200, { data: [{ id: "qwen-feedback" }] });
     if (pathname === "/models") {
       assert.equal(request.headers.authorization, "Bearer " + mockKey);
       return json(response, 200, { data: [{ id: "deepseek-flash" }] });
+    }
+    if (pathname === "/api/user.info") return json(response, 200, {
+      status: "OK", result: [{handle: "ModelFixture", rating: problemWorkflow ? 2800 : 1400,
+        maxRating: problemWorkflow ? 2800 : 1400}],
+    });
+    if (pathname === "/api/user.rating") return json(response, 200, {status: "OK", result: []});
+    if (pathname === "/api/contest.list") return json(response, 200, {
+      status: "OK", result: [
+        {id: 2026, name: "Fixture contest", phase: "BEFORE", startTimeSeconds: 1820000000, durationSeconds: 7200},
+      ],
+    });
+    if (pathname === "/_e2e/submit" && request.method === "POST" && problemWorkflow) {
+      let raw = "";
+      for await (const chunk of request) raw += chunk;
+      const input = JSON.parse(raw);
+      const problem = algorithmCases.find(item => item.contest === input.contest && item.index === input.index);
+      const code = new URLSearchParams(input.code).get("code");
+      assert.ok(problem && code && judgedSubmissions.length < 2);
+      const verdict = judgedSubmissions.length === 0 ? "WRONG_ANSWER" : "OK";
+      judgedSubmissions.unshift({id: 975001 + judgedSubmissions.length, verdict, sourceCode: code,
+        creationTimeSeconds: Math.floor(Date.now() / 1000), programmingLanguage: "GNU C++17",
+        author: {members: [{handle: "ModelFixture"}]}, problem: {contestId: problem.contest, index: problem.index}});
+      return json(response, 200, {verdict});
+    }
+    if (pathname === "/api/user.status") {
+      const offset = Number(searchParams.get("from"));
+      const count = Number(searchParams.get("count"));
+      const signed = searchParams.has("apiSig");
+      if (signed) sourceOffsets.push(offset);
+      const records = problemWorkflow ? judgedSubmissions.map(({sourceCode, ...metadata}) =>
+        signed ? {...metadata, sourceCode} : metadata) : Array.from({ length: 132 }, (_, index) => {
+        const id = 971132 - index;
+        return { id, creationTimeSeconds: 1770000000 - index, programmingLanguage: "C++",
+          verdict: "WRONG_ANSWER", author: {members: [{handle: "ModelFixture"}]},
+          problem: {contestId: 8844, index: "A"},
+          ...(signed && (id !== olderSubmission || olderSourceAvailable) ? {sourceCode: "int main() {}"} : {}) };
+      });
+      return json(response, 200, {status: "OK", result: records.slice(offset - 1, offset - 1 + count)});
     }
     if (pathname === "/problemset/problem/8833/A") {
       calls.push({ source: "statement", id: "blocked-before-send" });
@@ -65,8 +110,36 @@ const fixture = http.createServer(async (request, response) => {
     const material = JSON.parse(body.messages[1].content);
     const id = material.userReport.reflection;
     calls.push({ source: cloud ? "deepseek" : "local", id, answers: material.userReport.answers });
+    if (problemWorkflow && id === require("../mcp/playwright-e2e.cjs").feedback) {
+      assert.equal(cloud, false);
+      const submissions = material.truth.submissions;
+      assert.deepEqual(submissions.timeline.map(item => item.verdict), ["WRONG_ANSWER", "OK"]);
+      assert.equal(submissions.firstSubmissionSource.source, "int answer = 0;");
+      assert.equal(submissions.adjacentDiffs.length, 1);
+      assert.match(submissions.adjacentDiffs[0].diff, /\+ int answer = 1;/);
+      return json(response, 200, {choices: [{finish_reason: "stop", message: {content: JSON.stringify({
+        status: "diagnosis", issueKey: "implementation", topic: "implementation", evidenceRefs: ["C1", "R1"],
+      })}}]});
+    }
+    if (id.startsWith("repair-long ")) {
+      const [diff] = material.truth.submissions.adjacentDiffs;
+      assert.match(diff.diff, /NEW HEADER/);
+      assert.match(diff.diff, /\+ return correct_value;/);
+      assert.equal(diff.truncated, false);
+      assert.match(material.userReport.reflection, /main-obstacle-is-here$/);
+      assert.match(material.userReport.answers[0].answer, /answer-tail$/);
+    }
+    if (id === "repair-diagnosis" && cloud) {
+      const attempts = calls.filter(call => call.id === id).length;
+      if (attempts === 2) return json(response, 503, {});
+      const topic = attempts === 3 ? ["implementation"] : "implementation";
+      return json(response, 200, {choices: [{finish_reason: "stop", message: {content: JSON.stringify({
+        status: "diagnosis", topic, issueKey: "implementation", evidenceRefs: ["R1"],
+      })}}]});
+    }
     if (held.has(id)) await held.get(id);
-    if (["full-history", "partial-history", "invalid-history-ref", "missing-history-ref"].includes(id)) {
+    if (["full-history", "partial-history", "invalid-history-ref", "missing-history-ref",
+      "mixed-history-ref", "report-only-history-ref"].includes(id)) {
       const submissions = material.truth.submissions;
       assert.deepEqual(submissions.firstSubmissionSource, { submissionId: historyIds[0], source: firstSource });
       assert.deepEqual(submissions.timeline.map(entry => entry.id), historyIds.slice(0, firstAcceptedAttempt));
@@ -87,9 +160,17 @@ const fixture = http.createServer(async (request, response) => {
         "partial-history": [diffAt(17).citations[0].ref, acceptedDiff.citations[1].ref],
         "invalid-history-ref": [diffAt(28).citations[0].ref, "C99999"],
         "missing-history-ref": [],
+        "mixed-history-ref": [acceptedDiff.citations[1].ref, "R1", "A1"],
+        "report-only-history-ref": ["R1"],
       }[id];
+      const reportOnly = id === "report-only-history-ref";
+      if (reportOnly) {
+        const allowed = body.response_format.schema.properties.evidenceRefs.items.enum;
+        assert.ok(allowed.includes("R1") && allowed.includes("A1"));
+      }
       return json(response, 200, { choices: [{ finish_reason: "stop", message: { content: JSON.stringify({
-        status: "diagnosis", topic: "", issueKey: "none", evidenceRefs,
+        status: "diagnosis", topic: reportOnly ? "implementation" : "",
+        issueKey: reportOnly ? "implementation" : "none", evidenceRefs,
       }) } }] });
     }
     if (id === "first-accepted-source") {
@@ -130,6 +211,16 @@ async function waitFor(operation, label, timeout = 15000) {
   throw Error("Timed out waiting for " + label, { cause: lastError });
 }
 const listen = (server, port) => new Promise((resolve, reject) => server.once("error", reject).listen(port, "127.0.0.1", resolve));
+async function allocatePorts(count) {
+  const reservations = Array.from({length: count}, () => net.createServer());
+  try {
+    await Promise.all(reservations.map(server => listen(server, 0)));
+    return reservations.map(server => server.address().port);
+  } finally {
+    await Promise.all(reservations.filter(server => server.listening).map(server =>
+      new Promise(resolve => server.close(resolve))));
+  }
+}
 const getCount = (source, id) => calls.filter(call => call.source === source && call.id === id).length;
 const seen = (source, id) => waitFor(() => getCount(source, id) > 0, source + " " + id);
 const gate = id => {
@@ -182,7 +273,7 @@ async function stopBackend() {
 }
 
 async function lockProfile() {
-  blocker = spawn(pg("psql.exe"), connection.map(String), { windowsHide: true, stdio: ["pipe", "pipe", "inherit"] });
+  blocker = spawn(pg("psql.exe"), connection().map(String), { windowsHide: true, stdio: ["pipe", "pipe", "inherit"] });
   let output = "";
   blocker.stdout.on("data", chunk => { output += chunk; });
   blocker.stdin.write("BEGIN; SELECT id FROM profiles WHERE id=1 FOR UPDATE; SELECT 'LOCKED';\n");
@@ -342,9 +433,21 @@ async function checkFullHistory() {
   await submit(1, 4, "missing-history-ref");
   const missing = await state(1, 4, "insufficient");
   assert.match(missing.result.summary, /没有给出可核对的源码引文/);
+  sql(`UPDATE practice_reviews SET answers='[{"question":"Where did it fail?","answer":"During the state update."}]'
+       WHERE session_id=1 AND position=4`);
+  await submit(1, 4, "mixed-history-ref");
+  const mixed = await state(1, 4, "diagnosis");
+  assert.deepEqual(mixed.result.evidence.map(entry => [entry.source, entry.quote]),
+    [[undefined, "int value = 31;"], ["reflection", "mixed-history-ref"], ["answer", "During the state update."]]);
+  assert.match(mixed.result.summary, /还参考了你的复盘/);
   await unbind();
+  await submit(1, 4, "report-only-history-ref");
+  const reported = await state(1, 4, "diagnosis");
+  assert.deepEqual(reported.result.evidence.map(entry => entry.source), ["reflection"]);
+  assert.match(reported.result.summary, /^建议依据你的复盘/);
   console.log("PASS both models receive the complete first source and patches through the first AC; review still shows the full history");
   console.log("PASS valid one-sided references are accepted and missing or unknown references have distinct messages");
+  console.log("PASS reflection and answer references remain valid when adjacent source diffs exist");
 }
 
 async function checkAcceptedSource() {
@@ -386,6 +489,103 @@ async function checkAcceptedSource() {
   await submit(4, 1, "missing-first-source");
   await state(4, 1, "insufficient");
   console.log("PASS first-attempt AC sends only the initial source; missing first source is reported and open histories reach the latest attempt");
+}
+
+async function checkRepairs() {
+  const middle = Array.from({length: 265}, (_, i) => "int unchanged" + i + " = " + i + ";").join("\n");
+  const before = Buffer.from("// OLD HEADER\n" + middle + "\nreturn wrong_value;\n").toString("base64");
+  const after = Buffer.from("// NEW HEADER\n" + middle + "\nreturn correct_value;\n").toString("base64");
+  const answer = "details ".repeat(60) + "answer-tail";
+  sql(`
+    INSERT INTO submissions(cf_submission_id,profile_id,problem_id,submitted_at,programming_language,verdict)
+      SELECT i,1,p.id,now(),'C++',verdict FROM problems p
+      CROSS JOIN (VALUES (966001,'WRONG_ANSWER'),(966002,'OK')) x(i,verdict) WHERE p.contest_id=8844;
+    INSERT INTO submission_sources(cf_submission_id,source_bytes)
+      VALUES (966001,decode('${before}','base64')), (966002,decode('${after}','base64'));
+    UPDATE practice_reviews SET answers='[{"question":"Where?","answer":"${answer}"}]'
+      WHERE session_id=4 AND position=4`);
+  await submit(4, 4, "repair-long " + "details ".repeat(190) + "main-obstacle-is-here");
+  await state(4, 4, "insufficient");
+  console.log("PASS distant edits and the full reflection and answer reach the model");
+
+  await bind();
+  await submit(4, 1, "repair-diagnosis");
+  const diagnosed = await state(4, 1, "diagnosis");
+  await submit(4, 1, "repair-diagnosis");
+  const failed = await state(4, 1, "failed");
+  assert.deepEqual(failed.previousDiagnosis, diagnosed.result);
+  assert.match(failed.result.summary, /DeepSeek 暂时无法/);
+  assert.equal(sql("SELECT is_current FROM diagnostic_follow_ups WHERE session_id=4 AND position=1"), "t");
+  await submit(4, 1, "repair-diagnosis");
+  const malformed = await state(4, 1, "failed");
+  assert.match(malformed.result.summary, /字段格式有误/);
+  assert.deepEqual(malformed.previousDiagnosis, diagnosed.result);
+  await unbind();
+  console.log("PASS failed retries preserve the diagnosis; malformed replies are reported as format errors");
+
+  sql(`INSERT INTO sync_states(profile_id,scope,status,checkpoint,last_success_at) VALUES
+    (1,'catalog','ready','{}',now()),(1,'submissions','ready','{"complete":true,"watermark":0}',now())`);
+  const count = () => sql("SELECT count(*) FROM submission_sources WHERE cf_submission_id=" + olderSubmission);
+  const waitForSync = () => waitFor(async () => {
+    const dashboard = await api("/api/dashboard");
+    return dashboard.sync.sources?.status === "ready" && !dashboard.job.running;
+  }, "source synchronization", 35000);
+  await api("/api/sources", {key: "synthetic-source-key", secret: "synthetic-source-secret"}, 202);
+  await waitForSync();
+  assert.equal(count(), "0");
+  assert.equal(sql("SELECT count(*) FROM submissions WHERE cf_submission_id=" + olderSubmission), "1");
+  olderSourceAvailable = true;
+  sourceOffsets.length = 0;
+  await api("/api/sync", {}, 202);
+  await waitForSync();
+  assert.ok(sourceOffsets.includes(91));
+  assert.equal(count(), "1");
+  console.log("PASS manual source sync backfills an older missing submission");
+}
+
+async function checkPracticeAndContests() {
+  const group = await api("/api/practice", {});
+  assert.equal(group.items.length, 4);
+  assert.equal(new Set(group.items.map(item => item.contest + item.index)).size, 4);
+  const action = (step, position) => api("/api/practice/action", {id: group.id, action: step, position});
+  assert.ok((await action("start", 1)).items[0].running);
+  assert.deepEqual((await action("start", 2)).items.map(item => item.running), [false, true, false, false]);
+  const skipped = (await action("skip", 2)).items[1];
+  assert.ok(skipped.skipped && !skipped.running);
+  await action("end");
+  assert.notEqual((await api("/api/practice?id=" + group.id)).end, null);
+  const contests = await waitFor(async () => {
+    const result = await api("/api/contests");
+    return !result.refreshing && result.entries.length ? result : null;
+  }, "contest API");
+  assert.equal(contests.entries[0].phase, "BEFORE");
+  console.log("PASS practice recommendation, timer switching, skipping, archive and contest API");
+}
+
+async function checkPlaywrightWorkflow() {
+  problemWorkflow = true;
+  try {
+    sql(`UPDATE profiles SET rating=2800,max_rating=2800 WHERE id=1;
+      UPDATE coverage_periods SET target_tags=ARRAY['dp','graphs','dfs and similar','strings','data structures','implementation'];
+      INSERT INTO sync_states(profile_id,scope,status,last_success_at) VALUES (1,'catalog','ready',now())
+        ON CONFLICT (profile_id,scope) DO UPDATE SET status='ready',last_success_at=excluded.last_success_at;
+      INSERT INTO problems(contest_id,problem_index,title,rating,tags,in_catalog)
+        SELECT x.contest,x.index,x.title,x.rating,x.tags,true
+        FROM jsonb_to_recordset(${escaped(JSON.stringify(algorithmCases))}::jsonb)
+          AS x(contest bigint,index text,title text,rating integer,tags text[]);
+      INSERT INTO problem_statement_cache(problem_id,sections)
+        SELECT id,'{"description":"Isolated workflow fixture","input":"N","output":"Answer","examples":[]}'
+        FROM problems WHERE rating>=2500;`);
+    await api("/api/sources", {key: "synthetic-source-key", secret: "synthetic-source-secret"}, 202);
+    await waitFor(async () => {
+      const current = await api("/api/dashboard");
+      return current.ready && !current.job.running && current.sync.sources?.status === "ready";
+    }, "Playwright workflow fixtures", 35000);
+    await require("../mcp/playwright-e2e.cjs").checkProblemWorkflow(
+      "http://127.0.0.1:" + webPort, "http://127.0.0.1:" + fixturePort);
+  } finally {
+    problemWorkflow = false;
+  }
 }
 
 function prepareLocalFixture() {
@@ -480,6 +680,7 @@ async function checkLazyLocal() {
 
 async function run() {
   try {
+    [webPort, dbPort, fixturePort, lazyPort, conflictPort, timeoutPort] = await allocatePorts(6);
     exec(pg("initdb.exe"), ["-D", pgData, "-U", "cf_guide", "--auth=trust", "--locale=C", "--encoding=UTF8"]);
     exec(pg("pg_ctl.exe"), ["-D", pgData, "-l", path.join(scratch, "postgres.log"), "-o", "-h 127.0.0.1 -p " + dbPort,
       "-w", "-t", "20", "start"], { stdio: "ignore", timeout: 25000 });
@@ -488,11 +689,29 @@ async function run() {
     seed();
     await listen(fixture, fixturePort);
     console.log("Isolated model test database and loopback fixture ready");
-    await checkRouting();
-    await checkRecovery();
-    await checkFullHistory();
+    if (process.argv.includes("--e2e-only")) {
+      await startBackend();
+      await checkPlaywrightWorkflow();
+      return;
+    }
+    const onlyBrowser = process.argv.includes("--browser-only");
+    if (onlyBrowser) {
+      await startBackend();
+    } else {
+      await checkRouting();
+      await checkRecovery();
+      await checkFullHistory();
+    }
     await checkAcceptedSource();
-    await checkLazyLocal();
+    if (!onlyBrowser) await checkRepairs();
+    if (onlyBrowser || process.argv.includes("--browser")) {
+      await require("../mcp/browser-check.cjs")(webPort, scratch, firstSource, !onlyBrowser);
+    }
+    if (!onlyBrowser) {
+      await checkPracticeAndContests();
+      if (process.argv.includes("--playwright-e2e")) await checkPlaywrightWorkflow();
+      await checkLazyLocal();
+    }
   } catch (error) {
     console.error("Fixture data:", scratch, "\n", backendLog?.slice(-4000));
     throw error;
@@ -502,6 +721,13 @@ async function run() {
     fixture.close();
     fixture.closeAllConnections?.();
     if (postgresStarted) exec(pg("pg_ctl.exe"), ["-D", pgData, "-w", "-t", "20", "-m", "fast", "stop"]);
+    if (process.argv.includes("--cleanup")) {
+      const resolved = fs.realpathSync(scratch);
+      if (path.dirname(resolved) === fs.realpathSync(path.join(root, "build")) &&
+          path.basename(resolved).startsWith("review-model-flow-")) {
+        fs.rmSync(resolved, {recursive: true, force: true, maxRetries: 5, retryDelay: 100});
+      }
+    }
   }
 }
 

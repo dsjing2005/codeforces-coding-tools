@@ -109,6 +109,10 @@ std::vector<practice::FocusNote> focusNotes(Database &db) {
         WHERE s.profile_id=1 AND i.reflection_used_at IS NULL
           AND i.reflection_updated_at>=CURRENT_TIMESTAMP-INTERVAL '14 days'
           AND (c.state IS NULL OR c.state='failed')
+          AND NOT EXISTS (
+            SELECT 1 FROM diagnostic_follow_ups d
+            WHERE d.profile_id=s.profile_id AND d.session_id=i.session_id AND d.position=i.position AND d.is_current
+          )
         ORDER BY i.reflection_updated_at DESC,i.session_id DESC,i.position
     )");
     for (const auto &row : rows) {

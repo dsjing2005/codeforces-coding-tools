@@ -3,4 +3,5 @@
 /build/
 /node_modules/
 /frontend/node_modules/
+/mcp/node_modules/
 /frontend/dist/

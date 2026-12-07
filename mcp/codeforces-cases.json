@@ -1,0 +1,12 @@
+[
+  {"contest":868,"index":"F","title":"Yet Another Minimization Problem","rating":2500,"tags":["divide and conquer","dp"]},
+  {"contest":321,"index":"E","title":"Ciel and Gondolas","rating":2600,"tags":["data structures","divide and conquer","dp"]},
+  {"contest":547,"index":"D","title":"Mike and Fish","rating":2600,"tags":["dfs and similar","constructive algorithms","graphs"]},
+  {"contest":1178,"index":"F2","title":"Long Colorful Strip","rating":2600,"tags":["dp"]},
+  {"contest":896,"index":"C","title":"Willem, Chtholly and Seniorious","rating":2600,"tags":["data structures","probabilities"]},
+  {"contest":235,"index":"C","title":"Cyclical Quest","rating":2700,"tags":["data structures","string suffix structures","strings"]},
+  {"contest":455,"index":"D","title":"Serega and Fun","rating":2700,"tags":["data structures"]},
+  {"contest":19,"index":"E","title":"Fairy","rating":2900,"tags":["dsu","dfs and similar","divide and conquer"]},
+  {"contest":914,"index":"F","title":"Substrings in a String","rating":3000,"tags":["data structures","string suffix structures","bitmasks","brute force","strings"]},
+  {"contest":1209,"index":"G2","title":"Into Blocks (hard version)","rating":3200,"tags":["data structures"]}
+]

@@ -352,7 +352,7 @@ void SyncRunner::run(const std::string &requested, bool full) {
     if (sourceAuthorizationConfigured(db_)) {
         scope("sources", [&] {
             const auto credentials = sourceCredentials(db_);
-            submissions(handle, &credentials);
+            submissions(handle, &credentials, full);
             importedWithSources = true;
         });
     }
@@ -431,7 +431,8 @@ void SyncRunner::saveSubmissions(const JsonValue &page, const JsonValue &checkpo
     });
 }
 
-void SyncRunner::submissions(const std::string &handle, const SourceCredentials *credentials) {
+void SyncRunner::submissions(const std::string &handle, const SourceCredentials *credentials,
+                             bool retryMissingSources) {
     const std::string scopeName = credentials ? "sources" : "submissions";
     const std::string owner = credentials ? handle : "";
     const unsigned pageSize = credentials ? 100 : 500;
@@ -467,8 +468,11 @@ void SyncRunner::submissions(const std::string &handle, const SourceCredentials 
     const auto previous = checkpoint.get("complete", false).asBool()
         ? checkpoint.get("watermark", 0).asInt64() : checkpoint.get("initialHead", 0).asInt64();
     const auto pending = db_.execSqlSync(R"(
-        SELECT min(cf_submission_id) FROM submissions WHERE profile_id=1 AND (verdict IS NULL OR verdict='TESTING')
-    )")[0][0];
+        SELECT min(x.cf_submission_id) FROM submissions x
+        WHERE x.profile_id=1 AND (x.verdict IS NULL OR x.verdict='TESTING' OR ($1::boolean AND NOT EXISTS (
+            SELECT 1 FROM submission_sources s WHERE s.cf_submission_id=x.cf_submission_id
+        )))
+    )", retryMissingSources ? "true" : "false")[0][0];
     const auto floor = previous > 0 && !pending.isNull()
         ? std::min(previous, pending.as<Json::Int64>()) : previous;
     JsonValue newest(Json::Int64(0));

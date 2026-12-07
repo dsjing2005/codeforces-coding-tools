@@ -41,6 +41,7 @@ type ReviewState = {
   statement: string;
   stale?: boolean;
   result?: Decision | null;
+  previousDiagnosis?: Decision | null;
   perception?: Material | null;
   answers?: { question: string; answer: string }[];
   history: Related[];
@@ -177,7 +178,8 @@ function ReviewContent({ id, position, contest, nextModel }: ReviewProps) {
     }
   }
   if (!review) return <p className="muted" role="status">{error || "正在读取复盘记录…"}</p>;
-  const result = review.result;
+  const previousDiagnosis = review.previousDiagnosis;
+  const result = previousDiagnosis ?? review.result;
   const reflection = reflectionDraft ?? review.reflection;
   const statement = statementDraft ?? review.statement;
   const canRetryLocally = review.model?.source === "deepseek" &&
@@ -186,7 +188,8 @@ function ReviewContent({ id, position, contest, nextModel }: ReviewProps) {
   const progress = review.cloudStarted ? "已开始向云端发送" : states[review.state];
   return <div className="review-content">
     {error && <p className="notice" role="alert">{error}</p>}
-    {review.state === "cloud_unknown" && result?.summary && <p className="notice" role="status">{result.summary}</p>}
+    {(previousDiagnosis || review.state === "cloud_unknown") && review.result?.summary &&
+      <p className="notice" role="status">{review.result.summary}</p>}
     <p className="muted">新复盘将使用的模型　{modelLabel(nextModel)}</p>
     {review.state !== "idle" && <p className="muted">
       {pending || review.state === "cancelled" ? "本次任务选择的模型" : "本次复盘实际使用的模型"}　{modelLabel(review.model)}
@@ -218,9 +221,9 @@ function ReviewContent({ id, position, contest, nextModel }: ReviewProps) {
       </div>
     </form>
     {!pending && result && <div className="review-decision" aria-live="polite">
-      <strong>{states[review.state]}</strong>
+      <strong>{previousDiagnosis ? "上次诊断" : states[review.state]}</strong>
       {review.stale && <p className="muted">此结果基于上一次分析时的想法。</p>}
-      {result.summary && review.state !== "cloud_unknown" && <p>{result.summary}</p>}
+      {result.summary && (previousDiagnosis || review.state !== "cloud_unknown") && <p>{result.summary}</p>}
       {result.practice && <p><strong>补练建议</strong>　{result.practice}</p>}
       {result.skills?.length ? <p>解题技巧　{result.skills.join("、")}</p> : null}
       {result.skillLabel ? <p>建议补练考点　{result.skillLabel}</p> : result.topic && <p>建议补练主题　{result.topic}</p>}

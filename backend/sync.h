@@ -22,7 +22,8 @@ private:
     JsonValue get(const std::string &path, const SourceCredentials *credentials = nullptr);
     void refreshContests();
     void run(const std::string &handle, bool full);
-    void submissions(const std::string &handle, const SourceCredentials *credentials = nullptr);
+    void submissions(const std::string &handle, const SourceCredentials *credentials = nullptr,
+                     bool retryMissingSources = false);
     void saveSubmissions(const JsonValue &page, const JsonValue &checkpoint, bool finish,
                          const std::string &scope, const std::string &sourceOwner);
     void scope(const std::string &name, const std::function<void()> &work);

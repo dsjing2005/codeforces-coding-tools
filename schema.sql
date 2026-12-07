@@ -384,7 +384,8 @@ WITH all_diagnoses AS (
     SELECT m.run_id,m.profile_id,m.problem_id,m.topic,m.issue_key,m.skill_key,
            CASE WHEN m.skill_key IS NULL THEN m.issue_key END AS topic_issue,
            r.session_id,r.position,r.completed_at,
-           c.state='diagnosis' AND r.reflection=i.reflection AND r.id=(
+           c.state IN ('diagnosis','queued','running','failed','cancelled','cloud_unknown')
+               AND r.reflection=i.reflection AND r.id=(
                SELECT id FROM practice_review_runs
                WHERE session_id=r.session_id AND position=r.position ORDER BY id DESC LIMIT 1
            ) AS is_current

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <iterator>
+#include <optional>
 #include <sstream>
 #include <drogon/utils/Utilities.h>
 
@@ -50,6 +51,54 @@ bool usable(const SubmissionVersion &version) {
     return !version.source.empty() && version.source.find('\0') == std::string::npos;
 }
 
+struct LineEdit {
+    bool insertion;
+    std::size_t index;
+};
+
+std::optional<std::vector<LineEdit>> sparseEdits(const std::vector<std::string> &left,
+    const std::vector<std::string> &right, std::size_t start, std::size_t leftEnd, std::size_t rightEnd) {
+    // Explore the shortest edit paths across the full files, with a bound on large rewrites.
+    constexpr int maxEdits = 256;
+    constexpr int offset = maxEdits + 1;
+    using Coordinate = std::ptrdiff_t;
+    const auto leftLength = static_cast<Coordinate>(leftEnd - start);
+    const auto rightLength = static_cast<Coordinate>(rightEnd - start);
+    std::vector<Coordinate> frontier(2 * offset + 1);
+    std::vector<std::vector<Coordinate>> history;
+    for (int distance = 0; distance <= maxEdits; ++distance) {
+        history.push_back(frontier);
+        for (int diagonal = -distance; diagonal <= distance; diagonal += 2) {
+            const auto index = offset + diagonal;
+            const bool insert = diagonal == -distance ||
+                (diagonal != distance && frontier[index - 1] < frontier[index + 1]);
+            auto x = insert ? frontier[index + 1] : frontier[index - 1] + 1;
+            auto y = x - diagonal;
+            while (x < leftLength && y < rightLength && left[start + x] == right[start + y]) {
+                ++x;
+                ++y;
+            }
+            frontier[index] = x;
+            if (x < leftLength || y < rightLength) continue;
+
+            std::vector<LineEdit> edits;
+            for (int step = distance; step > 0; --step) {
+                const auto k = x - y;
+                const auto &previous = history[step];
+                const bool inserted = k == -step ||
+                    (k != step && previous[offset + k - 1] < previous[offset + k + 1]);
+                const auto prior = inserted ? k + 1 : k - 1;
+                x = previous[offset + prior];
+                y = x - prior;
+                edits.push_back({inserted, start + static_cast<std::size_t>(inserted ? y : x)});
+            }
+            std::reverse(edits.begin(), edits.end());
+            return edits;
+        }
+    }
+    return std::nullopt;
+}
+
 Diff compare(const SubmissionVersion &before, const SubmissionVersion &after) {
     const auto left = lines(before.source);
     const auto right = lines(after.source);
@@ -61,6 +110,27 @@ Diff compare(const SubmissionVersion &before, const SubmissionVersion &after) {
         --leftEnd;
         --rightEnd;
     }
+    constexpr std::size_t patchLimit = 4200;
+    std::string patch;
+    if (start > 0 && (leftEnd > start || rightEnd > start)) {
+        patch = "  " + utf8Prefix(left[start - 1], 150) + '\n';
+    }
+    bool clippedLine = false;
+    const auto appendLine = [&](const char *prefix, const std::string &line) {
+        const auto quote = utf8Prefix(line, patchLimit - patch.size() - 3);
+        clippedLine = clippedLine || quote.size() < line.size();
+        patch += prefix + quote + '\n';
+    };
+    if (const auto edits = sparseEdits(left, right, start, leftEnd, rightEnd)) {
+        for (const auto &edit : *edits) {
+            if (patch.size() + 3 >= patchLimit) return {std::move(patch), true};
+            if (edit.insertion) appendLine("+ ", right[edit.index]);
+            else appendLine("- ", left[edit.index]);
+        }
+        return {std::move(patch), clippedLine};
+    }
+
+    // Large rewrites still provide a bounded excerpt of comparable lines.
     constexpr std::size_t maxLines = 240;
     const auto ln = std::min(maxLines, leftEnd - start);
     const auto rn = std::min(maxLines, rightEnd - start);
@@ -71,30 +141,17 @@ Diff compare(const SubmissionVersion &before, const SubmissionVersion &after) {
                 static_cast<unsigned short>(1 + lcs[i+1][j+1]) : std::max(lcs[i+1][j], lcs[i][j+1]);
         }
     }
-    std::string patch;
-    if (start > 0 && (ln || rn)) patch = "  " + utf8Prefix(left[start - 1], 150) + '\n';
-    constexpr std::size_t patchLimit = 4200;
-    bool clippedLine = false;
-    const auto appendLine = [&](const char *prefix, const std::string &line) {
-        const auto quote = utf8Prefix(line, patchLimit - patch.size() - 3);
-        clippedLine = quote.size() < line.size();
-        patch += prefix + quote + '\n';
-    };
-    int changes = 0;
     for (std::size_t i = 0, j = 0; (i < ln || j < rn) && patch.size() + 3 < patchLimit;) {
         if (i < ln && j < rn && left[start+i] == right[start+j]) {
             ++i;
             ++j;
         } else if (j == rn || (i < ln && lcs[i+1][j] >= lcs[i][j+1])) {
             appendLine("- ", left[start+i++]);
-            ++changes;
         } else {
             appendLine("+ ", right[start+j++]);
-            ++changes;
         }
     }
-    return {std::move(patch), clippedLine || ln < leftEnd - start || rn < rightEnd - start ||
-            changes < static_cast<int>(ln + rn - 2*lcs[0][0])};
+    return {std::move(patch), true};
 }
 
 JsonValue row(const SubmissionVersion &version) {
