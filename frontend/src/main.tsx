@@ -167,9 +167,9 @@ function PracticeList({ session, takenAt, now, busy, onAction, notificationPermi
           <div className="metrics-inline"><span className={item.running ? "running time" : "time"}>{duration(seconds)}</span>
             <span className="muted">{item.attempts} 次提交</span></div>
           <div className="action-inline">
-            {canPractice && <button className="button small subtle" disabled={busy} onClick={() =>
-              void onAction(item.skipped ? "undoSkip" : "skip", item.position)}>
-              {item.skipped ? "撤销跳过" : "跳过此题"}</button>}
+            {canPractice && <button className="button small subtle" disabled={busy || (!item.skipped && !item.running)}
+              onClick={() => void onAction(item.skipped ? "undoSkip" : "pause", item.position)}>
+              {item.skipped ? "撤销跳过" : "暂停"}</button>}
           </div>
         </div>
         <Review id={session.id} position={item.position} contest={item.contest} nextModel={reviewModel} />

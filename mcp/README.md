@@ -51,6 +51,8 @@ npm --prefix mcp run live -- --contest 510 --index B --sync --review
 
 `--sync` 点击项目的同步按钮。`--review` 使用该题已有的反馈触发一次新的复盘，沿用项目当前配置的 DeepSeek 或 Qwen。正常的 DeepSeek 调用可能消耗 API 额度。真实判题比对使用 Codeforces 公共 API，题面如果出现站点验证，脚本会单独报告页面状态。
 
+2026-12-07 已通过隔离端到端检查和 510B 的真实同步复盘验收。验收记录包含官方判定比对、计时和实际使用的模型。真实提交验收待测试账号授权。 [修改记录](../修改记录.md)
+
 ## Codeforces 2500+ 测试集
 
 题名和评分已通过 Codeforces 官方题库 API 核对。机器可读清单见 [codeforces-cases.json](./codeforces-cases.json)。

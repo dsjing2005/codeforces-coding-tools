@@ -1,4 +1,5 @@
 const assert = require("node:assert/strict");
+const {setTimeout: sleep} = require("node:timers/promises");
 const {chromium} = require("playwright");
 const cases = require("./codeforces-cases.json");
 
@@ -35,6 +36,8 @@ module.exports = {feedback, async checkProblemWorkflow(app, fixture) {
     const practice = project.getByRole("region", {name: "练习题目"});
     await practice.getByRole("heading", {name: "当前练习"}).waitFor();
     const card = practice.locator("article.problem").first();
+    const pause = card.getByRole("button", {name: "暂停", exact: true});
+    assert.equal(await pause.isDisabled(), true);
     const link = card.getByRole("link").first();
     const href = await link.getAttribute("href");
     assert.ok(cases.some(item => href === `${official}/problemset/problem/${item.contest}/${item.index}`));
@@ -43,6 +46,18 @@ module.exports = {feedback, async checkProblemWorkflow(app, fixture) {
     await card.locator(".time.running").waitFor();
     // The app attributes submissions strictly after the recommendation second.
     await card.locator(".time.running").filter({hasNotText: /^00:00:00$/}).waitFor();
+    await pause.click();
+    await card.locator(".time.running").waitFor({state: "detached"});
+    assert.equal(await pause.isDisabled(), true);
+    assert.equal(await card.getByText("已跳过", {exact: true}).count(), 0);
+    const pausedElapsed = await card.locator(".time").innerText();
+    await sleep(1100);
+    assert.equal(await card.locator(".time").innerText(), pausedElapsed);
+    const [resumed] = await Promise.all([project.waitForEvent("popup"), link.click()]);
+    await resumed.waitForURL(href);
+    await resumed.close();
+    await card.locator(".time.running").waitFor();
+    console.log("PASS Playwright pauses the timer and resumes it from the problem link");
 
     for (const [attempt, code, verdict] of [
       [1, "int answer = 0;", "WRONG_ANSWER"], [2, "int answer = 1;", "OK"],
