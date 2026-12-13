@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
-import { call } from "./api";
+import { call, usePolling } from "./api";
 
 type Evidence = { submissionId?: string; quote: string; side?: "-" | "+"; line?: number; source?: "reflection" | "answer" };
 type Decision = {
@@ -147,6 +147,7 @@ function ReviewContent({ id, position, contest, nextModel }: ReviewProps) {
   const [error, setError] = useState("");
   const pending = review?.state === "queued" || review?.state === "running";
   const read = useCallback(async () => {
+    setError("");
     try {
       const state = await call<ReviewState>(`/api/review?id=${encodeURIComponent(id)}&position=${position}`);
       setReview(state);
@@ -156,11 +157,7 @@ function ReviewContent({ id, position, contest, nextModel }: ReviewProps) {
     }
   }, [id, position]);
   useEffect(() => { void read(); }, [read]);
-  useEffect(() => {
-    if (!pending) return;
-    const timer = window.setInterval(() => void read(), 2300);
-    return () => window.clearInterval(timer);
-  }, [pending, read]);
+  usePolling(read, 2300, pending, false);
   async function submit(action: "save" | "analyze" | "answer" | "retryLocal", text: string, reflection?: string) {
     setBusy(true);
     setSaved(false);
@@ -177,7 +174,9 @@ function ReviewContent({ id, position, contest, nextModel }: ReviewProps) {
       setBusy(false);
     }
   }
-  if (!review) return <p className="muted" role="status">{error || "正在读取复盘记录…"}</p>;
+  if (!review) return error
+    ? <p role="alert">{error} <button type="button" className="button small subtle" onClick={() => void read()}>重试</button></p>
+    : <p className="muted" role="status">正在读取复盘记录…</p>;
   const previousDiagnosis = review.previousDiagnosis;
   const result = previousDiagnosis ?? review.result;
   const reflection = reflectionDraft ?? review.reflection;
@@ -239,7 +238,7 @@ function ReviewContent({ id, position, contest, nextModel }: ReviewProps) {
     {review.state === "question" && result?.question && <form className="review-form" onSubmit={(event) => {
       event.preventDefault();
       void submit("answer", answer.trim());
-    }}><label>{result.question}<textarea rows={2} value={answer} maxLength={700}
+    }}><label>{result.question}<textarea rows={2} value={answer} maxLength={700} disabled={busy}
       onChange={(event) => setAnswer(event.target.value)} /></label>
       <button className="button small" disabled={busy || !answer.trim()}>提交答案并重新分析</button>
     </form>}

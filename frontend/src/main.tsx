@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { createRoot } from "react-dom/client";
-import { call } from "./api";
+import { call, usePolling } from "./api";
 import { Contests } from "./Contests";
 import { ModelSettings, Review, SourceAuthorization, type ModelSelection, type ReviewModel } from "./Review";
 import "./style.css";
@@ -215,7 +215,8 @@ function App() {
   const [handle, setHandle] = useState("");
   const [section, setSection] = useState<"practice" | "records" | "contests">("practice");
   const [historical, setHistorical] = useState<Session | null>(null);
-  const selected = useRef<string | null>(null);
+  const [selected, setSelected] = useState<string | null>(null);
+  const [archiveError, setArchiveError] = useState("");
   const sequence = useRef(0);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -227,7 +228,8 @@ function App() {
   );
   const [pageVisible, setPageVisible] = useState(() => !document.hidden && document.hasFocus());
   const notified = useRef(new Set<string>());
-  const session = selected.current ? historical : data?.session;
+  const archiveId = selected && selected !== data?.session?.id ? selected : null;
+  const session = archiveId ? historical : data?.session;
   const activeSession = data?.session?.end === null ? data.session : null;
   const overdue = activeSession?.items.filter((item) =>
     item.acceptedAt === null && !item.skipped && !item.reminderAcknowledged &&
@@ -235,15 +237,10 @@ function App() {
 
   const refresh = useCallback(async () => {
     const request = ++sequence.current;
-    const id = selected.current;
     try {
-      const [next, archive] = await Promise.all([
-        call<Dashboard>("/api/dashboard"),
-        id ? call<Session>(`/api/practice?id=${encodeURIComponent(id)}`) : Promise.resolve(null),
-      ]);
+      const next = await call<Dashboard>("/api/dashboard");
       if (request !== sequence.current) return;
       setData(next);
-      setHistorical(archive);
       setTakenAt(performance.now());
       setTransportError("");
     } catch (failure) {
@@ -251,12 +248,32 @@ function App() {
     }
   }, []);
 
+  usePolling(refresh, 3500);
   useEffect(() => {
-    void refresh();
-    const poll = window.setInterval(() => void refresh(), 3500);
+    if (!archiveId || section !== "practice") return;
+    let active = true;
+    let timer: number;
+    async function loadArchive(id: string) {
+      try {
+        const archive = await call<Session>(`/api/practice?id=${encodeURIComponent(id)}`);
+        if (!active) return;
+        setHistorical(archive);
+        setArchiveError("");
+      } catch (failure) {
+        if (active) setArchiveError((failure as Error).message);
+      }
+      if (active) timer = window.setTimeout(() => void loadArchive(id), 3500);
+    }
+    void loadArchive(archiveId);
+    return () => { active = false; window.clearTimeout(timer); };
+  }, [archiveId, section]);
+
+  const running = activeSession?.items.some(item => item.running);
+  useEffect(() => {
+    if (!running) return;
     const timer = window.setInterval(() => setNow(performance.now()), 500);
-    return () => { window.clearInterval(poll); window.clearInterval(timer); };
-  }, [refresh]);
+    return () => window.clearInterval(timer);
+  }, [running]);
 
   useEffect(() => {
     const updateVisibility = () => setPageVisible(!document.hidden && document.hasFocus());
@@ -303,8 +320,7 @@ function App() {
     try {
       const result = await call<Session | { ok: boolean }>(path, body);
       if ("items" in result) {
-        if (path === "/api/practice") selected.current = null;
-        if (selected.current === result.id) setHistorical(result);
+        if (path === "/api/practice") setSelected(null);
         setData((previous) => previous && (path === "/api/practice" || previous.session?.id === result.id)
           ? { ...previous, session: result } : previous);
         setTakenAt(performance.now());
@@ -320,11 +336,11 @@ function App() {
   }
 
   function showSession(id: string | null) {
-    selected.current = id;
+    setSelected(id);
+    setArchiveError("");
     setHistorical(null);
     setSection("practice");
     setError("");
-    void refresh();
   }
 
   function bind(event: FormEvent<HTMLFormElement>) {
@@ -333,7 +349,7 @@ function App() {
   }
 
   const active = Boolean(activeSession);
-  const notice = error || transportError || data?.job.error;
+  const notice = error || transportError || (section === "practice" && archiveId && archiveError) || data?.job.error;
   return <div className="app-shell">
     <aside className="sidebar">
       <div className="brand"><span className="brand-mark" aria-hidden="true">&lt;/&gt;</span>
@@ -384,16 +400,17 @@ function App() {
             </section> : section === "records" ? <Records data={data} onChoose={showSession} /> :
               <>
                 <section className="panel practice-intro">
-                  <div><h2>{selected.current ? "历史练习" : active ? "继续练习" : "开始一组练习"}</h2>
-                    <p>{selected.current ? "查看本组题目、计时和结果，或补充反馈。"
+                  <div><h2>{selected ? "历史练习" : active ? "继续练习" : "开始一组练习"}</h2>
+                    <p>{selected ? "查看本组题目、计时和结果，或补充反馈。"
                       : !data.ready ? "首次同步完成后，可按当前水平推荐四道题。"
                       : active ? "点击题目链接开始计时。单题累计满 30 分钟时会提醒。"
                       : "每组四道题，结合历史表现与本周期未覆盖的主题。"}</p></div>
-                  {selected.current
+                  {selected
                     ? <button className="button primary" onClick={() => showSession(null)}>返回工作台</button>
                     : !active && <button className="button primary" disabled={busy || !data.ready}
                       onClick={() => void action("/api/practice", {})}>开始刷题</button>}
                 </section>
+                {archiveId && !session && !archiveError && <p role="status">正在读取历史练习…</p>}
                 {session && <PracticeList key={session.id} session={session} takenAt={takenAt} now={now} busy={busy}
                   reviewModel={{ source: data.reviewModel, name: data.reviewModelName }}
                   notificationPermission={notificationPermission} enableNotification={() => void enableNotification()}

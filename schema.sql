@@ -120,6 +120,11 @@ CREATE TABLE IF NOT EXISTS submissions (
 CREATE INDEX IF NOT EXISTS submissions_recent
     ON submissions (profile_id, submitted_at DESC, cf_submission_id DESC);
 
+-- Incremental sync looks for the oldest still-unsettled submission.
+CREATE INDEX IF NOT EXISTS submissions_pending
+    ON submissions (profile_id, cf_submission_id)
+    WHERE verdict IS NULL OR verdict = 'TESTING';
+
 CREATE INDEX IF NOT EXISTS submissions_by_problem
     ON submissions (profile_id, problem_id, submitted_at, cf_submission_id);
 
@@ -158,6 +163,9 @@ CREATE UNIQUE INDEX IF NOT EXISTS practice_sessions_one_open
 
 CREATE INDEX IF NOT EXISTS practice_sessions_by_period
     ON practice_sessions (profile_id, period_start, recommended_at);
+
+CREATE INDEX IF NOT EXISTS practice_sessions_recent
+    ON practice_sessions (profile_id, recommended_at DESC, id DESC);
 
 CREATE TABLE IF NOT EXISTS practice_items (
     session_id bigint NOT NULL REFERENCES practice_sessions (id),

@@ -549,10 +549,22 @@ async function checkPracticeAndContests() {
   assert.equal(new Set(group.items.map(item => item.contest + item.index)).size, 4);
   const action = (step, position) => api("/api/practice/action", {id: group.id, action: step, position});
   assert.ok((await action("start", 1)).items[0].running);
+  await action("start", 1);
+  assert.equal(sql(`SELECT count(*) FROM practice_timer_segments WHERE session_id=${group.id} AND item_position=1`), "1");
+  await api("/api/practice/action", {id: group.id, action: "acknowledgeReminder", position: 1}, 409);
+  sql(`UPDATE practice_timer_segments SET started_at=started_at-interval '30 minutes'
+       WHERE session_id=${group.id} AND item_position=1`);
+  const paused = (await action("pause", 1)).items[0];
+  assert.ok(!paused.running && !paused.skipped && paused.elapsed >= 1800);
+  assert.equal((await action("pause", 1)).items[0].elapsed, paused.elapsed);
+  assert.ok((await action("acknowledgeReminder", 1)).items[0].reminderAcknowledged);
+  const resumed = (await action("start", 1)).items[0];
+  assert.ok(resumed.running && resumed.reminderAcknowledged && resumed.elapsed >= paused.elapsed);
   assert.deepEqual((await action("start", 2)).items.map(item => item.running), [false, true, false, false]);
   const skipped = (await action("skip", 2)).items[1];
   assert.ok(skipped.skipped && !skipped.running);
   await action("end");
+  await api("/api/practice/action", {id: group.id, action: "start", position: 1}, 409);
   assert.notEqual((await api("/api/practice?id=" + group.id)).end, null);
   const contests = await waitFor(async () => {
     const result = await api("/api/contests");

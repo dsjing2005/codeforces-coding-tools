@@ -31,7 +31,16 @@ module.exports = {feedback, async checkProblemWorkflow(app, fixture) {
         <form method="post"><textarea aria-label="Source code" name="code"></textarea><button>Submit</button></form>`});
     });
     const project = await context.newPage();
+    let dashboardReads = 0;
+    await project.route(app + "/api/dashboard", async route => {
+      if (++dashboardReads === 1) await sleep(3900);
+      await route.continue();
+    });
     await project.goto(app);
+    await project.getByRole("button", {name: "开始刷题"}).waitFor({timeout: 10000});
+    assert.equal(dashboardReads, 1, "slow dashboard reads must not overlap");
+    await project.unroute(app + "/api/dashboard");
+    console.log("PASS slow dashboard response survives a full polling interval");
     await project.getByRole("button", {name: "开始刷题"}).click();
     const practice = project.getByRole("region", {name: "练习题目"});
     await practice.getByRole("heading", {name: "当前练习"}).waitFor();
@@ -73,8 +82,13 @@ module.exports = {feedback, async checkProblemWorkflow(app, fixture) {
     await card.locator(".time.running").waitFor({state: "detached"});
     const elapsed = await card.locator(".time").innerText();
     assert.notEqual(elapsed, "00:00:00");
+    await project.route(app + "/api/review?*", route =>
+      route.fulfill({status: 503, contentType: "text/html", body: "Unavailable"}), {times: 1});
     await card.getByText("做题复盘", {exact: true}).click();
+    await card.getByRole("alert").filter({hasText: "HTTP 503"}).waitFor({timeout: 5000});
+    await card.getByRole("button", {name: "重试", exact: true}).click();
     await card.getByRole("textbox", {name: "这道题的想法"}).fill(feedback);
+    console.log("PASS failed review read can be retried without reloading the page");
     await card.getByRole("button", {name: "保存并分析", exact: true}).click();
     await card.locator(".review-decision").getByText("诊断", {exact: true}).waitFor({timeout: 45000});
     await card.getByText(/本次复盘实际使用的模型.*Qwen/).waitFor();

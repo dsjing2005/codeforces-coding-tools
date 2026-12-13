@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { call } from "./api";
+import { call, usePolling } from "./api";
 
 type Phase = "BEFORE" | "CODING" | "PENDING_SYSTEM_TEST" | "SYSTEM_TEST" | "FINISHED";
 type Contest = {
@@ -87,11 +87,8 @@ export function Contests() {
     }
   }, []);
 
-  useEffect(() => {
-    void read();
-    const timer = window.setInterval(() => void read(), 3000);
-    return () => { window.clearInterval(timer); ++revision.current; };
-  }, [read]);
+  usePolling(read, 3000, !requesting);
+  useEffect(() => () => { ++revision.current; }, []);
 
   const entries = schedule?.entries.filter((entry) => group(entry.phase) === tab) ?? [];
   const refreshing = requesting || schedule?.refreshing;
