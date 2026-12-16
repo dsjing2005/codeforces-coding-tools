@@ -238,6 +238,33 @@ CREATE TABLE IF NOT EXISTS problem_statement_cache (
     sections jsonb NOT NULL CHECK (jsonb_typeof(sections) = 'object')
 );
 
+CREATE TABLE IF NOT EXISTS practice_assist_runs (
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    session_id bigint NOT NULL,
+    position smallint NOT NULL,
+    request_key text NOT NULL,
+    role text NOT NULL,
+    level smallint NOT NULL,
+    state text NOT NULL DEFAULT 'queued' CHECK (state IN ('queued','running','done','failed')),
+    model text NOT NULL,
+    version text NOT NULL,
+    source text NOT NULL,
+    fingerprint text,
+    params jsonb NOT NULL,
+    metrics jsonb NOT NULL DEFAULT '{}',
+    result jsonb,
+    error text,
+    created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    started_at timestamptz,
+    finished_at timestamptz,
+    CHECK ((role='hint' AND level BETWEEN 1 AND 3) OR (role='solver' AND level=0)),
+    FOREIGN KEY (session_id,position) REFERENCES practice_items(session_id,position),
+    UNIQUE (session_id,position,request_key)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS assist_active ON practice_assist_runs(session_id,position,level)
+    WHERE state IN ('queued','running');
+CREATE INDEX IF NOT EXISTS assist_recent ON practice_assist_runs(session_id,position,level,id DESC);
+
 CREATE TABLE IF NOT EXISTS practice_reviews (
     session_id bigint NOT NULL,
     position smallint NOT NULL,
@@ -429,5 +456,7 @@ CROSS JOIN LATERAL (
       AND (v.skill_key=d.skill_key OR (v.skill_key IS NULL AND d.skill_key IS NULL
            AND v.origin_problem_id=d.problem_id AND v.topic=d.topic AND v.topic_issue=d.topic_issue))
 ) history;
+
+\ir sql/learning_analytics.sql
 
 COMMIT;

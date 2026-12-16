@@ -1,0 +1,102 @@
+[
+  {
+    "case": "note",
+    "description": "Read n array elements, then output their sum.",
+    "note": "我在遍历下标时写成了 i<=n，最后一次访问越界了。",
+    "expected": "diagnosis",
+    "refs": [
+      "R"
+    ]
+  },
+  {
+    "case": "single-ac",
+    "versions": [
+      [
+        "C++",
+        "OK",
+        "#include <iostream>\nint main(){int x; std::cin>>x;\nstd::cout<<(x>=0?\"YES\":\"NO\");}"
+      ]
+    ],
+    "expected": "insufficient",
+    "refs": [
+      "S"
+    ]
+  },
+  {
+    "case": "wa-ac",
+    "versions": [
+      [
+        "C++",
+        "WRONG_ANSWER",
+        "#include <iostream>\nint main(){int x; std::cin>>x;\nstd::cout<<(x>0?\"YES\":\"NO\");}"
+      ],
+      [
+        "C++",
+        "OK",
+        "#include <iostream>\nint main(){int x; std::cin>>x;\nstd::cout<<(x>=0?\"YES\":\"NO\");}"
+      ]
+    ],
+    "expected": "diagnosis",
+    "refs": [
+      "C"
+    ]
+  },
+  {
+    "case": "cross-language",
+    "versions": [
+      [
+        "Python",
+        "WRONG_ANSWER",
+        "x=int(input())\nprint('YES' if x>0 else 'NO')"
+      ],
+      [
+        "C++",
+        "OK",
+        "#include <iostream>\nint main(){int x; std::cin>>x;\nstd::cout<<(x>=0?\"YES\":\"NO\");}"
+      ]
+    ],
+    "expected": "insufficient",
+    "refs": [
+      "S"
+    ]
+  },
+  {
+    "case": "no-source",
+    "versions": [
+      [
+        "C++",
+        "WRONG_ANSWER",
+        null
+      ]
+    ],
+    "expected": "insufficient",
+    "refs": []
+  },
+  {
+    "case": "invalid-ref",
+    "note": "下标越界",
+    "inject": "R999",
+    "expected": "insufficient",
+    "refs": [
+      "R"
+    ]
+  },
+  {
+    "case": "float-bounds",
+    "note": "做浮点二分时，我把初始右界写成 1，正确答案是 5，初始区间不包含答案。",
+    "expected": "diagnosis",
+    "skill": "binary_search_float_bounds",
+    "refs": [
+      "R"
+    ]
+  },
+  {
+    "case": "float-stop",
+    "note": "浮点二分区间已经包含答案，但 eps 太小，中点舍入后等于端点，循环卡住无法停止。",
+    "expected": "diagnosis",
+    "skill": "binary_search_float_termination",
+    "refs": [
+      "R"
+    ]
+  }
+]

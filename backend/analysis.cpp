@@ -528,6 +528,7 @@ JsonValue AnalysisRunner::request(std::int64_t session, int position, const std:
             savePracticeReflection(tx, session, position, text);
             return 0;
         }
+        if (worker_.getTaskCount() >= 8) throw ApiError(429, "模型队列已满，请稍后重试");
         if (localRetry && state != "cancelled" && state != "cloud_unknown" && state != "failed") {
             throw ApiError(409, "当前没有可切回本地重试的复盘任务");
         }
@@ -566,6 +567,12 @@ JsonValue AnalysisRunner::request(std::int64_t session, int position, const std:
 }
 
 void AnalysisRunner::recover() {
+    // No private drafts are persisted for replay. Do this before accepting new requests.
+    db_.execSqlSync(R"(
+        UPDATE practice_assist_runs SET state='failed',finished_at=clock_timestamp(),
+            error='本地服务重启，任务已中断，请重新填写临时材料并重试'
+        WHERE state IN ('queued','running')
+    )");
     worker_.runTaskInQueue([this] {
         try {
             const auto rows = transact(db_, [&](Database &tx) {

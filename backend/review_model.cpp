@@ -6,6 +6,9 @@
 #include <chrono>
 #include <thread>
 #include <windows.h>
+#ifdef CF_SOLVER_TRACE
+#include "../tests/holdout/output_profile.h"
+#endif
 
 namespace {
 
@@ -171,6 +174,59 @@ JsonValue LocalReviewModel::complete(const std::string &model, const ReviewPromp
         throw ApiError(503, "本地模型当前无法分析，请确认模型就绪后重试");
     }
     return parseDecision(reply ? completionChoice(*reply) : JsonValue{}, "本地模型返回的分析格式有误");
+}
+
+JsonValue LocalReviewModel::assist(const ReviewPrompt &prompt, const JsonValue &params, JsonValue &metrics) {
+    waitUntilReady(localReviewModel);
+    auto body = completionBody(localReviewModel, prompt.instructions, prompt.material, params["max_tokens"].asInt());
+    body["seed"] = params["seed"];
+    body["chat_template_kwargs"]["enable_thinking"] = params["enable_thinking"].asBool();
+    body["response_format"]["type"] = "json_schema";
+    body["response_format"]["schema"] = prompt.schema;
+    auto request = drogon::HttpRequest::newHttpJsonRequest(body);
+    request->setMethod(drogon::Post);
+    request->setPath("/v1/chat/completions");
+    const auto [result, response] = client_->sendRequest(request, params["timeout"].asInt());
+    if (result == drogon::ReqResult::Timeout) throw ApiError(504, "本地生成超时，请稍后重试");
+    if (result != drogon::ReqResult::Ok || !response)
+        throw ApiError(503, "本地模型连接中断，请重试");
+    const auto reply = response->getJsonObject();
+    if (response->statusCode()!=drogon::k200OK || !reply || !reply->isObject())
+        throw ApiError(502, "本地模型拒绝请求，请检查上下文长度和模型服务");
+    const auto &choice = completionChoice(*reply);
+    const auto &usage = (*reply)["usage"];
+    if (usage.isObject()) for (const auto *key : {"prompt_tokens","completion_tokens"})
+        if (usage[key].isUInt()) metrics[key] = usage[key];
+    if (choice["finish_reason"].isString()) {
+        const auto reason = choice["finish_reason"].asString();
+        metrics["finish"] = reason=="stop" || reason=="length" ? reason : "other";
+    }
+#ifdef CF_SOLVER_THINKING
+    if (params["enable_thinking"].asBool() && choice["message"].isObject()) {
+        // Only retain counters. Never serialize or log the reasoning text.
+        const auto &message=choice["message"];
+        for (const auto *key : {"reasoning_content","content"})
+            if (message[key].isString())
+                metrics[std::string(key)+"_bytes"]=static_cast<Json::UInt64>(message[key].asString().size());
+        if (usage.isObject() && usage["completion_tokens_details"].isObject()) {
+            const auto &n=usage["completion_tokens_details"]["reasoning_tokens"];
+            if (n.isUInt()) metrics["reasoning_tokens"]=n;
+        }
+        const auto &timings=(*reply)["timings"];
+        if (timings.isObject()) for (const auto *key : {"reasoning_ms","predicted_ms","prompt_ms"})
+            if (timings[key].isNumeric()) metrics[key]=timings[key];
+    }
+#endif
+#ifdef CF_SOLVER_TRACE
+    if (params["max_tokens"]==4096 && choice["message"].isObject() && choice["message"]["content"].isString())
+        metrics["profile"]=outputProfile(choice["message"]["content"].asString());
+#endif
+    if (metrics["finish"]=="length") throw ApiError(422, "输出已截断，未保存不完整结果");
+    if (metrics["finish"]!="stop") throw ApiError(502, "模型没有正常结束，请重试");
+    if (!choice["message"].isObject() || !choice["message"]["content"].isString() ||
+        choice["message"]["content"].asString().find_first_not_of(" \t\r\n")==std::string::npos)
+        throw ApiError(502, "本地模型返回空内容");
+    return parseDecision(choice, "本地模型返回的 JSON 格式无效");
 }
 
 DeepSeekReviewModel::DeepSeekReviewModel(trantor::EventLoop *loop)

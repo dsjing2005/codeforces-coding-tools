@@ -2,6 +2,8 @@ import { useCallback, useEffect, useRef, useState, type FormEvent } from "react"
 import { createRoot } from "react-dom/client";
 import { call, usePolling } from "./api";
 import { Contests } from "./Contests";
+import { Analytics } from "./Analytics";
+import { Assist } from "./Assist";
 import { ModelSettings, Review, SourceAuthorization, type ModelSelection, type ReviewModel } from "./Review";
 import "./style.css";
 
@@ -172,6 +174,7 @@ function PracticeList({ session, takenAt, now, busy, onAction, notificationPermi
               {item.skipped ? "撤销跳过" : "暂停"}</button>}
           </div>
         </div>
+        <Assist key={session.id+"/"+item.position} id={session.id} position={item.position} />
         <Review id={session.id} position={item.position} contest={item.contest} nextModel={reviewModel} />
       </article>;
     })}
@@ -213,7 +216,7 @@ function Records({ data, onChoose }: { data: Dashboard; onChoose: (id: string) =
 function App() {
   const [data, setData] = useState<Dashboard | null>(null);
   const [handle, setHandle] = useState("");
-  const [section, setSection] = useState<"practice" | "records" | "contests">("practice");
+  const [section, setSection] = useState<"practice" | "records" | "contests" | "analytics">("practice");
   const [historical, setHistorical] = useState<Session | null>(null);
   const [selected, setSelected] = useState<string | null>(null);
   const [archiveError, setArchiveError] = useState("");
@@ -359,6 +362,8 @@ function App() {
           <span className="nav-icon" aria-hidden="true">▤</span>练习工作台</button>
         <button aria-current={section === "records" ? "page" : undefined} onClick={() => { setSection("records"); setError(""); }}>
           <span className="nav-icon" aria-hidden="true">◷</span>历史记录</button>
+        <button aria-current={section === "analytics" ? "page" : undefined} onClick={() => { setSection("analytics"); setError(""); }}>
+          <span className="nav-icon" aria-hidden="true">◈</span>学习分析</button>
         <button aria-current={section === "contests" ? "page" : undefined} onClick={() => { setSection("contests"); setError(""); }}>
           <span className="nav-icon" aria-hidden="true">⚑</span>比赛列表</button>
       </nav>
@@ -367,7 +372,7 @@ function App() {
 
     <main className="workspace">
       <header className="page-header">
-        <div><h1>{section === "practice" ? "练习工作台" : section === "records" ? "历史记录" : "比赛列表"}</h1>
+        <div><h1>{{practice: "练习工作台", records: "历史记录", analytics: "学习分析", contests: "比赛列表"}[section]}</h1>
           {section !== "contests" && data?.profile && <p className="profile"><strong>@{data.profile.handle}</strong><span>{data.profile.rating ?? "未定级"} rating</span>
             {data.profile.maxRating !== null && <span>峰值 {data.profile.maxRating}</span>}</p>}</div>
         {section !== "contests" && data?.profile && <button className="button" disabled={busy || data.job.running} onClick={() => void action("/api/sync", {})}>
@@ -384,6 +389,10 @@ function App() {
         </section>)}
       </div>}
       {section === "contests" ? <Contests /> : !data ? <p className="muted" role="status">正在连接本地服务…</p> :
+        section === "analytics" ? (data.profile
+          ? <Analytics syncing={data.job.running} ready={data.ready}
+              lastSync={data.sync.submissions?.success ?? null} />
+          : <p className="notice">请先前往练习工作台绑定 Codeforces 账号并同步记录。</p>) :
         <div className="dashboard">
           <div className="main-column">
             {!data.profile ? <section className="panel welcome">

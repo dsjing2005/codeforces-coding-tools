@@ -122,6 +122,9 @@ int main(int argc, char **argv) {
             body["modelPort"] = modelPort;
             return body;
         });
+        route("/api/analytics", drogon::Get, work, port, [&](const Request &) {
+            return queryJson(*database, "SELECT report FROM learning_analytics");
+        });
         route("/api/dashboard", drogon::Get, work, port, [&](const Request &) {
             auto body = dashboard(*database);
             body["job"] = sync.progress();
@@ -150,6 +153,17 @@ int main(int argc, char **argv) {
             authorizeSources(*database, {body["key"].asString(), body["secret"].asString()});
             sync.request("", true, true);
             return ok();
+        }, 202);
+        route("/api/assist", drogon::Get, work, port, [&](const Request &request) {
+            return analysis.assistStatus(parseSession(request->getParameter("id")),
+                                         parsePosition(request->getParameter("position")));
+        });
+        route("/api/assist", drogon::Post, work, port, [&](const Request &request) {
+            const auto &body = *request->getJsonObject();
+            if (!body["id"].isString() || !body["position"].isInt() ||
+                body["position"].asInt()<1 || body["position"].asInt()>4)
+                throw ApiError(400, "无效的练习位置");
+            return analysis.assist(parseSession(body["id"].asString()), body["position"].asInt(), body);
         }, 202);
         route("/api/review", drogon::Get, work, port, [&](const Request &request) {
             return analysis.status(parseSession(request->getParameter("id")),

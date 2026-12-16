@@ -180,6 +180,13 @@ JsonValue parseProblemStatement(std::string_view html) {
     if (!header || !input || !output || header->end > input->start || input->end > output->start) return {};
 
     JsonValue sections(Json::objectValue);
+    for (const auto *key : {"time-limit","memory-limit"}) {
+        if (const auto limit = findBlock(header->contents,"div",key))
+            sections[key] = textContent(limit->contents);
+    }
+    if (statement.find("<img") != std::string_view::npos || statement.find("<svg") != std::string_view::npos)
+        sections["missingImage"] = true;
+    if (findBlock(statement,"div","interaction")) sections["interactive"] = true;
     sections["description"] = textContent(statement.substr(header->end, input->start - header->end));
     sections["input"] = sectionText(input->contents);
     sections["output"] = sectionText(output->contents);
@@ -193,7 +200,7 @@ JsonValue parseProblemStatement(std::string_view html) {
         const auto samples = sampleTests->contents;
         for (auto in = findBlock(samples, "div", "input"); in; ) {
             const auto out = findBlock(samples, "div", "output", in->end);
-            if (!out) break;
+            if (!out) { sections["incomplete"] = true; break; }
             const auto inputPre = findBlock(in->contents, "pre");
             const auto outputPre = findBlock(out->contents, "pre");
             if (inputPre && outputPre) {
@@ -201,9 +208,10 @@ JsonValue parseProblemStatement(std::string_view html) {
                 sample["input"] = textContent(inputPre->contents);
                 sample["output"] = textContent(outputPre->contents);
                 examples.append(std::move(sample));
-            }
+            } else sections["incomplete"] = true;
             in = findBlock(samples, "div", "input", out->end);
         }
+        if (examples.empty()) sections["incomplete"] = true;
     }
     return sections;
 }

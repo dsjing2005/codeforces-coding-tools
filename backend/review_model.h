@@ -23,6 +23,7 @@ public:
     LocalReviewModel(trantor::EventLoop *loop, int port);
     ~LocalReviewModel();
     JsonValue complete(const std::string &model, const ReviewPrompt &prompt);
+    JsonValue assist(const ReviewPrompt &prompt, const JsonValue &params, JsonValue &metrics);
 
 private:
     void waitUntilReady(const std::string &model);

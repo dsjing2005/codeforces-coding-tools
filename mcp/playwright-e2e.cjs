@@ -60,6 +60,47 @@ module.exports = {feedback, async checkProblemWorkflow(app, fixture) {
     assert.equal(await pause.isDisabled(), true);
     assert.equal(await card.getByText("已跳过", {exact: true}).count(), 0);
     const pausedElapsed = await card.locator(".time").innerText();
+    const assist = card.locator(".assist");
+    const second = practice.locator("article.problem").nth(1);
+    await card.getByText("做题复盘",{exact:true}).click();
+    const draft = card.getByRole("textbox",{name:"这道题的想法"});
+    await draft.fill("未保存的复盘草稿");
+    await assist.getByText("补充进度或手动题面").click();
+    await assist.getByRole("textbox",{name:/我想到哪了/}).fill("刚读题");
+    const levels=[];
+    project.on("request", req => {
+      if (req.method()==="POST" && req.url()===app+"/api/assist") levels.push(req.postDataJSON().level);
+    });
+    await assist.getByRole("button",{name:/给我提示/}).press("Enter");
+    for(let n=1;n<=3;n++){
+      if(n>1) await assist.getByRole("button",{name:/再提示一点/}).click();
+      await assist.getByText("自测",{exact:true}).nth(n-1).waitFor({timeout:8000});
+      assert.deepEqual(levels,[1,2,3].slice(0,n));
+    }
+    assert.equal(await assist.locator("pre").count(),0);
+    await assist.getByRole("button",{name:/查看完整题解/}).click();
+    await assist.getByText("模型题解 · 未运行").waitFor({timeout:8000});
+    await assist.getByText("展开代码").click();
+    await project.bringToFront();
+    // Keep the host clipboard intact while checking the exact payload.
+    await project.evaluate(()=>Object.defineProperty(navigator,"clipboard",{value:{
+      writeText:async text=>{window.copiedText=text;},readText:async()=>window.copiedText
+    }}));
+    await assist.getByRole("button",{name:/复制 GNU/}).click();
+    await assist.getByText("已复制",{exact:true}).waitFor({timeout:4000});
+    assert.equal(await project.evaluate(()=>navigator.clipboard.readText()),await assist.locator("code").textContent());
+    await project.setViewportSize({width:375,height:850});
+    assert.ok(await project.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),"long solution overflow");
+    await project.setViewportSize({width:1366,height:900});
+    await second.getByRole("button",{name:/给我提示/}).click();
+    await second.getByText("自测",{exact:true}).waitFor();
+    assert.equal(await draft.inputValue(),"未保存的复盘草稿");
+    assert.equal(await card.locator(".time").innerText(),pausedElapsed);
+    await project.reload();
+    await assist.getByText("自测",{exact:true}).nth(2).waitFor();
+    assert.equal(await second.getByText("自测",{exact:true}).count(),1);
+    assert.deepEqual(levels,[1,2,3,0,1]);
+    console.log("PASS three explicit levels, isolated drafts, per-item recovery, keyboard, copy and mobile code");
     await sleep(1100);
     assert.equal(await card.locator(".time").innerText(), pausedElapsed);
     const [resumed] = await Promise.all([project.waitForEvent("popup"), link.click()]);
@@ -94,6 +135,23 @@ module.exports = {feedback, async checkProblemWorkflow(app, fixture) {
     await card.getByText(/本次复盘实际使用的模型.*Qwen/).waitFor();
     assert.equal(await card.locator(".time").innerText(), elapsed);
     console.log("PASS Playwright end-to-end: problem link, mock WA/AC, sync, timer, feedback and local review");
+    const report = project.waitForResponse(app + "/api/analytics");
+    await project.getByRole("button", {name:"学习分析"}).click();
+    const stats = await (await report).json();
+    await project.locator(".analytics").waitFor({timeout: 5000});
+    assert.ok(stats.total >= 1 && stats.solved >= 1 && stats.timed >= 1);
+    assert.equal(await project.locator(".metrics strong").first().innerText(), String(stats.total));
+    assert.equal(await project.locator(".skill-report tbody tr").count(), 9);
+    assert.equal(await project.locator(".heat-grid button").count(), 30);
+    for (const name of ["Rating", "每周刷题", "首次 AC 率", "平均耗时"]) {
+      await project.locator(".trend-tabs").getByText(name,{exact:true}).click();
+      if (name !== "Rating") await project.locator(".trend svg").waitFor({timeout: 3000});
+    }
+    for (const width of [1366,390]) {
+      await project.setViewportSize({width,height:900});
+      assert.ok(await project.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "analytics layout overflow " + width);
+    }
+    console.log("PASS learning analytics overview, radar table, weekly trends, heatmap and mobile layout");
   } finally {
     await browser.close();
   }

@@ -1,8 +1,13 @@
-param([string]$OutputDir)
+param([string]$OutputDir, [switch]$Solver8192, [switch]$SolverTrace, [switch]$SolverCompact, [switch]$SolverThinking, [switch]$ThinkingProbe)
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
+if ($ThinkingProbe -and !$SolverThinking) { throw 'Use -ThinkingProbe only with -SolverThinking.' }
 if ($OutputDir) { $OutputDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDir) }
+if ($Solver8192 -and ($SolverTrace -or $SolverCompact)) { throw 'Use one experiment per build.' }
+if (($Solver8192 -or $SolverTrace -or $SolverCompact -or $SolverThinking) -and (!$OutputDir -or [IO.Path]::GetFullPath($OutputDir).TrimEnd('\') -eq (Join-Path $root 'build'))) {
+    throw 'The Solver experiment requires a separate -OutputDir.'
+}
 $toolsPath = Join-Path $root 'tools'
 $vcpkgToolchain = Join-Path $toolsPath 'vcpkg/scripts/buildsystems/vcpkg.cmake'
 $packages = Join-Path $toolsPath 'vcpkg_installed'
@@ -37,6 +42,11 @@ $configure = @(
     "-DCMAKE_TOOLCHAIN_FILE=$vcpkgToolchain", "-DVCPKG_INSTALLED_DIR=$packages",
     '-DVCPKG_MANIFEST_MODE=OFF', '-DVCPKG_TARGET_TRIPLET=x64-windows'
 )
+$configure += "-DCF_SOLVER_8192:BOOL=$($Solver8192.IsPresent)"
+$configure += "-DCF_SOLVER_TRACE:BOOL=$($SolverTrace.IsPresent)"
+$configure += "-DCF_SOLVER_COMPACT:BOOL=$($SolverCompact.IsPresent)"
+$configure += "-DCF_SOLVER_THINKING:BOOL=$($SolverThinking.IsPresent)"
+$configure += "-DCF_THINKING_PROBE:BOOL=$($ThinkingProbe.IsPresent)"
 & cmake.exe @configure
 if ($LASTEXITCODE -ne 0) { throw 'CMake configure failed.' }
 & cmake.exe --build $output --config Release --parallel

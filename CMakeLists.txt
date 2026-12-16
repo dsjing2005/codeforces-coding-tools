@@ -10,6 +10,7 @@ find_package(OpenSSL REQUIRED)
 add_executable(cf_guide
     backend/main.cpp
     backend/analysis.cpp
+    backend/assist.cpp
     backend/review_model.cpp
     backend/local_model_process.cpp
     backend/problem_statement.cpp
@@ -21,6 +22,29 @@ add_executable(cf_guide
     backend/sync.cpp
 )
 target_link_libraries(cf_guide PRIVATE Drogon::Drogon OpenSSL::Crypto)
+option(CF_SOLVER_8192 "Offline Solver output budget experiment" OFF)
+option(CF_SOLVER_TRACE "Offline Solver truncation diagnostics" OFF)
+option(CF_SOLVER_COMPACT "Offline concise Solver prompt" OFF)
+option(CF_SOLVER_THINKING "Offline Solver reasoning experiment" OFF)
+option(CF_THINKING_PROBE "Limit reasoning for offline development cases" OFF)
+if(CF_SOLVER_THINKING)
+    if(CF_SOLVER_8192 OR CF_SOLVER_TRACE OR CF_SOLVER_COMPACT)
+        message(FATAL_ERROR "Thinking requires the original prompt and 4096 budget")
+    endif()
+    target_compile_definitions(cf_guide PRIVATE CF_SOLVER_THINKING)
+    if(CF_THINKING_PROBE)
+        target_compile_definitions(cf_guide PRIVATE CF_THINKING_PROBE)
+    endif()
+endif()
+if(CF_SOLVER_TRACE OR CF_SOLVER_COMPACT)
+    target_compile_definitions(cf_guide PRIVATE CF_SOLVER_TRACE)
+endif()
+if(CF_SOLVER_COMPACT)
+    target_compile_definitions(cf_guide PRIVATE CF_SOLVER_COMPACT)
+endif()
+if(CF_SOLVER_8192)
+    target_compile_definitions(cf_guide PRIVATE CF_SOLVER_8192)
+endif()
 if(MSVC)
     target_link_libraries(cf_guide PRIVATE crypt32 ws2_32)
     target_compile_definitions(cf_guide PRIVATE NOMINMAX)

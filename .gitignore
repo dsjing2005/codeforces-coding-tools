@@ -4,4 +4,5 @@
 /node_modules/
 /frontend/node_modules/
 /mcp/node_modules/
+/tests/judge/node_modules/
 /frontend/dist/

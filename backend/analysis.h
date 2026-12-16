@@ -18,8 +18,11 @@ public:
     JsonValue request(std::int64_t session, int position, const std::string &action,
                       const std::string &text, const std::optional<std::string> &reflection);
     void recover();
+    JsonValue assistStatus(std::int64_t session, int position);
+    JsonValue assist(std::int64_t session, int position, const JsonValue &body);
 
 private:
+    void runAssist(std::int64_t run, const JsonValue &item, const JsonValue &input, JsonValue params);
     void analyze(std::int64_t session, int position, std::int64_t attempt);
     std::string beginCloudDispatch(std::int64_t session, int position, std::int64_t attempt);
 

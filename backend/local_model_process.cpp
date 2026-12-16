@@ -45,6 +45,7 @@ std::vector<wchar_t> modelEnvironment() {
 }  // namespace
 
 struct LocalModelProcess::Handles {
+    Handle reservation;
     Handle job;
     Handle process;
 };
@@ -61,6 +62,14 @@ LocalModelProcess::LocalModelProcess(int port) : handles_(std::make_unique<Handl
         throw ApiError(503, "本地 Qwen 权重缺失，请检查 data/models/Qwen3.5-4B-Q4_K_M.gguf");
     }
     if (logDir.empty()) throw ApiError(503, "本地模型日志目录未配置，请用 Start.cmd 启动项目");
+
+    // A separate offline instance must not allocate another copy of the same weights.
+    const auto name = L"Local\\CFGuide-Qwen-" + std::to_wstring(fs::hash_value(fs::weakly_canonical(weights)));
+    const auto reservation = CreateMutexW(nullptr, FALSE, name.c_str());
+    const auto exists = GetLastError()==ERROR_ALREADY_EXISTS;
+    handles_->reservation.reset(reservation);
+    if (!reservation || exists)
+        throw ApiError(503, "同一模型已由其他实例加载，请等待评测结束或关闭另一实例");
 
     handles_->job.reset(CreateJobObjectW(nullptr, nullptr));
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
@@ -109,7 +118,15 @@ LocalModelProcess::LocalModelProcess(int port) : handles_(std::make_unique<Handl
     PROCESS_INFORMATION info{};
     auto arguments = L"\"" + executable.wstring() + L"\" -m \"" + weights.wstring() +
         L"\" --host 127.0.0.1 --port " + std::to_wstring(port) +
-        L" --alias qwen-feedback -c 16384 -np 1 -ngl 99 -b 512 -ub 256 --no-webui --reasoning off";
+        L" --alias qwen-feedback -c 16384 -np 1 -ngl 99 -b 512 -ub 256 --no-webui";
+#ifdef CF_SOLVER_THINKING
+    arguments += L" --reasoning on --reasoning-format deepseek";
+#ifdef CF_THINKING_PROBE
+    arguments += L" --reasoning-budget 1024";
+#endif
+#else
+    arguments += L" --reasoning off";
+#endif
     auto environment = modelEnvironment();
     if (!CreateProcessW(executable.c_str(), arguments.data(), nullptr, nullptr, TRUE,
                         EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,

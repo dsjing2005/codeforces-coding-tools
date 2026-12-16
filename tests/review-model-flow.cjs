@@ -93,6 +93,15 @@ const fixture = http.createServer(async (request, response) => {
       await held.get("blocked-before-send");
       return json(response, 404, {});
     }
+    if (pathname === "/problemset/problem/8813/A") {
+      response.writeHead(200,{"Content-Type":"text/html"});
+      return response.end(`<div class="problem-statement"><div class="header">SECRET_TITLE
+        <div class="time-limit">2 seconds</div><div class="memory-limit">256 MB</div></div>
+        <p>${"t".repeat(1600)} FULL_END</p><div class="input-specification">n</div>
+        <div class="output-specification">n</div><div class="sample-tests">
+        ${[1,2,3].map(n=>'<div class="input"><pre>'+n+'</pre></div><div class="output"><pre>'+n+'</pre></div>').join("")}
+        </div></div>`);
+    }
     if (pathname !== "/v1/chat/completions" && pathname !== "/chat/completions") return json(response, 404, {});
     const cloud = pathname === "/chat/completions";
     let raw = "";
@@ -105,9 +114,20 @@ const fixture = http.createServer(async (request, response) => {
       assert.equal(body.thinking.type, "disabled");
     } else {
       assert.equal(request.headers.authorization, undefined);
-      assert.equal(body.chat_template_kwargs.enable_thinking, false);
+      assert.equal(body.chat_template_kwargs.enable_thinking,
+        process.argv.includes("--solver-thinking") && body.max_tokens===4096);
     }
     const material = JSON.parse(body.messages[1].content);
+    if (material.statement) {
+      assert.equal(cloud,false);
+      return await require("./assist-fixture.cjs").reply(body, material, response, json);
+    }
+    const mock = require("./assist-fixture.cjs");
+    if (mock.coachCase) {
+      assert.equal(cloud,false);
+      return json(response,200,{choices:[{finish_reason:"stop",message:{
+        content:JSON.stringify(mock.coach(mock.coachCase,material))}}]});
+    }
     const id = material.userReport.reflection;
     calls.push({ source: cloud ? "deepseek" : "local", id, answers: material.userReport.answers });
     if (problemWorkflow && id === require("../mcp/playwright-e2e.cjs").feedback) {
@@ -193,7 +213,7 @@ const fixture = http.createServer(async (request, response) => {
       : { status: "insufficient", summary: "Fixture result" };
     json(response, 200, { choices: [{ finish_reason: "stop", message: { content: JSON.stringify(decision) } }] });
   } catch (error) {
-    console.error(error);
+    console.error("Fixture validation error",error.name,error.code);
     json(response, 500, {});
   }
 });
@@ -303,6 +323,45 @@ function seed() {
       VALUES(4,4,'','{}','{"status":"insufficient"}')`);
 }
 
+function checkAnalytics() {
+  const empty = JSON.parse(sql("SELECT report FROM learning_analytics"));
+  assert.equal(empty.total, 0);
+  assert.equal(empty.seconds, null);
+  assert.equal(empty.days.length, 30);
+  assert.equal(empty.weeks.length, 12);
+  const stats = JSON.parse(sql(`BEGIN;
+    UPDATE problems SET tags=ARRAY['dp','greedy'] WHERE contest_id=8811;
+    INSERT INTO submissions(cf_submission_id,profile_id,problem_id,submitted_at,verdict,programming_language)
+      SELECT n,1,p.id,s.recommended_at+interval '20 minutes',v,'C++'
+      FROM (VALUES (1,8811,'WRONG_ANSWER'),(2,8811,'OK'),(3,8812,'OK'),
+                   (4,8813,'TESTING'),(5,8814,'WRONG_ANSWER')) AS x(n,c,v)
+      JOIN problems p ON p.contest_id=c CROSS JOIN practice_sessions s WHERE s.id=1;
+    INSERT INTO practice_timer_segments(session_id,item_position,started_at,stopped_at)
+      SELECT id,1,recommended_at,recommended_at+interval '25 minutes' FROM practice_sessions WHERE id=1;
+    SELECT report FROM learning_analytics;
+    ROLLBACK;`));
+  assert.deepEqual([stats.total,stats.solved,stats.first,stats.seconds,stats.timed], [3,2,1,1200,1]);
+  assert.equal(stats.skills.length, 2);
+  assert.ok(stats.skills.every(s => s.total === 1 && s.first === 0 && s.seconds === 1200));
+  assert.deepEqual(stats.bands, [{low: 1400,total: 3,solved: 2}]);
+  assert.equal(stats.days.reduce((sum,d) => sum+d.total,0), 3);
+  assert.equal(stats.weeks.reduce((sum,w) => sum+w.total,0), 3);
+  assert.ok(stats.weeks.some(w => w.rate === 33.3 && w.seconds === 1200));
+  const levels = JSON.parse(sql(`BEGIN;
+    INSERT INTO rating_changes VALUES (1,102,'Later',10,1300,1400,now()),
+      (1,101,'Earlier',20,1200,1300,now()-interval '7 days');
+    UPDATE problems SET rating=CASE WHEN contest_id<8830 THEN 800 ELSE 2000 END,
+      tags=CASE WHEN contest_id<8830 THEN ARRAY['dp'] ELSE ARRAY['graphs'] END;
+    INSERT INTO submissions(cf_submission_id,profile_id,problem_id,submitted_at,verdict,programming_language)
+      SELECT id,1,id,now(),'OK','C++' FROM problems;
+    SELECT report FROM learning_analytics;
+    ROLLBACK;`));
+  assert.deepEqual(levels.ratings.map(r=>r.value), [1300,1400]);
+  assert.ok(levels.skills.every(s=>s.total===8 && s.first===8 && s.timed===0));
+  assert.ok(levels.skills.find(s=>s.tag==="graphs").score > levels.skills.find(s=>s.tag==="dp").score);
+  console.log("PASS analytics deduplicates, orders ties, excludes pending verdicts and clips timers at AC");
+}
+
 async function checkRouting() {
   await startBackend();
   await submit(1, 4, "save-only", "save");
@@ -348,6 +407,8 @@ async function checkRecovery() {
   assert.equal((await review(2, 2)).state, "queued");
   await stopBackend();
   closeOnWire();
+  // Recreate a populated pre-assist database before testing the idempotent upgrade.
+  sql("DROP TABLE practice_assist_runs");
   sql(`INSERT INTO practice_reviews(session_id,position,state) VALUES(2,4,'queued');
     UPDATE practice_items SET reflection='legacy-pending' WHERE session_id=2 AND position=4;
     INSERT INTO practice_reviews(session_id,position,state,model_source,model_name)
@@ -543,8 +604,106 @@ async function checkRepairs() {
   console.log("PASS manual source sync backfills an older missing submission");
 }
 
+const requestAssist = (level,extra={},expected=202) =>
+  api("/api/assist",{id:"4",position:1,role:level?"hint":"solver",level,key:require("node:crypto").randomUUID(),...extra},expected);
+const readAssist = (id="4",position=1) => api("/api/assist?id="+id+"&position="+position);
+const finishedAssist = (run,id="4",position=1,timeout=15000) => waitFor(async()=>
+  (await readAssist(id,position)).runs.find(r=>r.id===run.id && ["done","failed"].includes(r.state)),"assist "+run.id,timeout);
+
+async function checkAssist() {
+  const mock = require("./assist-fixture.cjs");
+  const manual = require("./assist-dev.json")[0].statement;
+  sql(`DELETE FROM problem_statement_cache WHERE problem_id=(SELECT id FROM problems WHERE contest_id=8813);
+       INSERT INTO problems(contest_id,problem_index,title,rating,tags) VALUES(8899,'B','Variant',1400,ARRAY['implementation'])`);
+  const full = await requestAssist(0,{id:"1",position:3});
+  assert.equal((await finishedAssist(full,"1",3)).state,"done");
+  const statement=mock.requests.at(-1).material.statement;
+  assert.ok(statement.description.endsWith("FULL_END") && !JSON.stringify(statement).includes("SECRET_TITLE"));
+  assert.equal(statement.examples.length,3);
+  assert.equal(statement["time-limit"],"2 seconds");
+  await bind();
+  const snapshot = () => sql(`SELECT jsonb_build_array(
+    (SELECT jsonb_agg(r ORDER BY session_id,position) FROM practice_reviews r),
+    (SELECT jsonb_agg(r ORDER BY id) FROM practice_review_runs r),
+    (SELECT jsonb_agg(r ORDER BY run_id) FROM diagnostic_memory r),
+    (SELECT jsonb_agg(r ORDER BY run_id) FROM diagnostic_follow_ups r),
+    (SELECT jsonb_agg(r ORDER BY id) FROM practice_timer_segments r),
+    (SELECT jsonb_agg(r ORDER BY session_id,position) FROM practice_items r),
+    (SELECT jsonb_agg(r ORDER BY problem_id) FROM problem_statement_cache r),
+    (SELECT report FROM learning_analytics))`);
+  const before=snapshot();
+  const prior=await review(4,1);
+  assert.ok(prior.history.some(h=>h.preview?.contest===8899));
+  await requestAssist(4,{},400);
+  await requestAssist(0,{progress:"not allowed"},400);
+  await requestAssist(1,{id:"999"},404);
+  await requestAssist(1,{problem:123},400);
+  await requestAssist(1,{progress:"a".repeat(2401)},400);
+  const key="replay-001";
+  const a=await requestAssist(1,{key,progress:"slow"});
+  assert.deepEqual(await requestAssist(1,{key,progress:"slow"}),a);
+  await requestAssist(1,{},409);
+  const b=await requestAssist(2,{manual:{...manual,title:"spoiler",tags:["dp"],catalogRationale:"spoiler",code:"spoiler"}});
+  const c=await requestAssist(0,{manual});
+  await requestAssist(3,{},429);
+  assert.equal((await readAssist("4",2)).runs.length,0);
+  assert.equal((await api("/api/dashboard")).reviewModel,"deepseek");
+  for(const r of [a,b,c]) assert.equal((await finishedAssist(r)).state,"done");
+  assert.deepEqual(mock.requests.slice(-3).map(x=>x.solver),[false,false,true]);
+  assert.deepEqual(mock.requests.at(-1).material,{statement:manual});
+  assert.deepEqual(mock.requests.at(-2).material,{statement:manual});
+  const goodSolver=await finishedAssist(c);
+  assert.equal(goodSolver.result.verification,"not_run");
+  const cutSolver=await finishedAssist(await requestAssist(0,{manual:{...manual,description:"truncated-solver"}}));
+  assert.match(cutSolver.error,/截断/);
+  assert.ok(cutSolver.stale && cutSolver.result.code);
+  assert.ok(!JSON.stringify(cutSolver).includes("synthetic-secret"));
+  if(process.argv.includes("--solver-thinking")){
+    assert.equal(cutSolver.metrics.reasoning_content_bytes,Buffer.byteLength("synthetic-secret"));
+    assert.equal(cutSolver.metrics.reasoning_tokens,4);
+    assert.equal(cutSolver.metrics.predicted_ms,120);
+    assert.equal(cutSolver.metrics.reasoning_ms,undefined);
+    assert.ok(!sql("SELECT metrics::text FROM practice_assist_runs").includes("synthetic-secret"));
+  }
+  if(process.argv.includes("--solver-trace") || process.argv.includes("--solver-compact")){
+    const profile=cutSolver.metrics.profile;
+    assert.equal(profile.stage,"value");
+    assert.equal(profile.last,"boundaries");
+    assert.equal(profile.sizes.boundaries,1600);
+    assert.ok(profile.duplicateWindows/profile.windows>0.9);
+    assert.equal(goodSolver.metrics.profile.stage,"closed");
+  }else assert.equal(cutSolver.metrics.profile,undefined);
+  assert.deepEqual(await requestAssist(1,{key,progress:"slow"}),a);
+  for(const [progress,reason] of [["cut",/截断/],["blank",/空内容/],["leak",/拦截/],["wrong-type",/字段/]]) {
+    const bad=await finishedAssist(await requestAssist(1,{progress}));
+    assert.match(bad.error,reason);
+    assert.ok(bad.stale && bad.result.question);
+  }
+  for(const [patch,reason] of [[{description:"no-code"},/code/],[{missingImage:true},/图片/],
+    [{description:"interactive problem"},/交互/],[{description:"x".repeat(16000)},/预算/]]) {
+    const bad=await finishedAssist(await requestAssist(0,{manual:{...manual,...patch}}));
+    assert.match(bad.error,reason);
+    assert.ok(bad.stale && bad.result.code);
+  }
+  assert.equal(snapshot(),before);
+  assert.deepEqual((await review(4,1)).history,prior.history);
+  assert.equal((await review(4,1)).previousDiagnosis?.summary,prior.previousDiagnosis?.summary);
+  const started=await requestAssist(1,{progress:"slow"});
+  await waitFor(async()=> (await readAssist()).runs.some(r=>r.id===started.id && r.state==="running"),"claim assist");
+  const queued=await requestAssist(3);
+  await stopBackend();
+  await startBackend();
+  for(const job of [started,queued]) assert.match((await finishedAssist(job)).error,/重启/);
+  assert.equal((await finishedAssist(await requestAssist(1))).state,"done");
+  await unbind();
+  assert.equal(sql("SELECT count(*) FROM diagnostic_follow_ups WHERE is_current")!=="0",true);
+  console.log("PASS assist local-only, whitelist, queue, failures, recovery and read-only practice invariants");
+}
+
 async function checkPracticeAndContests() {
   const group = await api("/api/practice", {});
+  assert.equal(group.items.filter(i=>i.focusTopic).length,1);
+  assert.equal(group.items[0].contest,8899);
   assert.equal(group.items.length, 4);
   assert.equal(new Set(group.items.map(item => item.contest + item.index)).size, 4);
   const action = (step, position) => api("/api/practice/action", {id: group.id, action: step, position});
@@ -628,7 +787,11 @@ function prepareLocalFixture() {
       else if(q.url==="/v1/models") body={data:[{id:"qwen-feedback"}]};
       else { if(JSON.parse(raw).model!=="qwen-feedback") process.exit(3);
         fs.appendFileSync(log,"complete "+process.pid+"\\n");
-        body={choices:[{message:{content:'{"status":"insufficient","summary":"Lazy fixture"}'}}]}; }
+        const budget=JSON.parse(raw).max_tokens;
+        const reply=budget===720 ? {status:"insufficient",summary:"Lazy fixture"} :
+          budget===384 ? ${JSON.stringify(require("./assist-fixture.cjs").hint)} :
+          ${JSON.stringify(require("./assist-fixture.cjs").solution)};
+        body={choices:[{finish_reason:"stop",message:{content:JSON.stringify(reply)}}]}; }
       r.writeHead(200,{"Content-Type":"application/json"});r.end(JSON.stringify(body));
     });
     if(process.env.CF_FIXTURE_STALL) setInterval(()=>{},1000);
@@ -657,10 +820,13 @@ async function checkLazyLocal() {
   assert.match((await state(3, 2, "failed")).result.summary, /权重缺失/);
   assert.equal(fs.existsSync(events), false);
   fs.writeFileSync(weights, "synthetic stub");
-  await Promise.all([submit(3, 2, "lazy-first"), submit(3, 4, "lazy-second")]);
+  const [hint,solver] = await Promise.all([requestAssist(1),requestAssist(0),
+    submit(3, 2, "lazy-first"), submit(3, 4, "lazy-second")]);
+  assert.equal((await finishedAssist(hint)).state,"done");
+  assert.equal((await finishedAssist(solver)).state,"done");
   await Promise.all([state(3, 2, "insufficient"), state(3, 4, "insufficient")]);
   const entries = fs.readFileSync(events, "utf8").trim().split("\n");
-  assert.deepEqual(entries.map(line => line.split(" ")[0]), ["start", "complete", "complete"]);
+  assert.deepEqual(entries.map(line => line.split(" ")[0]), ["start", "complete", "complete","complete","complete"]);
   const worker = Number(entries[0].split(" ")[1]);
   await stopBackend();
   await waitFor(() => {
@@ -671,6 +837,7 @@ async function checkLazyLocal() {
   await listen(conflicting, conflictPort);
   try {
     await startBackend(conflictPort, env);
+    assert.match((await finishedAssist(await requestAssist(0))).error,/端口被占用/);
     await submit(4, 1, "occupied-port");
     assert.match((await state(4, 1, "failed")).result.summary, /端口被占用/);
   } finally { conflicting.close(); }
@@ -699,8 +866,33 @@ async function run() {
     postgresStarted = true;
     migrate();
     seed();
+    checkAnalytics();
     await listen(fixture, fixturePort);
     console.log("Isolated model test database and loopback fixture ready");
+    if (process.argv.includes("--assist-timeout")) {
+      await startBackend();
+      const run=await requestAssist(1,{progress:"timeout"});
+      await waitFor(async()=> (await readAssist()).runs.some(r=>r.state==="running"),"slow assist");
+      await submit(1,1,"while busy","save");
+      assert.equal((await review(1,1)).reflection,"while busy");
+      assert.match((await finishedAssist(run,"4",1,70000)).error,/超时/);
+      console.log("PASS real HTTP timeout against delayed fixture and independent note save");
+      return;
+    }
+    const holdout = process.argv.includes("--holdout-real");
+    const probe = process.argv.includes("--thinking-probe");
+    if (holdout || probe || process.argv.includes("--eval-real") || process.argv.includes("--eval-mock")) {
+      const real = holdout || probe || process.argv.includes("--eval-real");
+      if (real && exec("powershell.exe", ["-NoProfile","-Command",
+        "if (Get-Process -Name llama-server,cf_guide -ErrorAction SilentlyContinue) { 'busy' }"]) === "busy")
+        throw Error("检测到工作台或 llama-server 正在运行，请退出后再运行独立评测");
+      await startBackend(real ? lazyPort : fixturePort, real ?
+        {CF_LOCAL_MODEL_ROOT:root,CF_LOCAL_MODEL_LOG_DIR:scratch} : {});
+      if (probe) await (await import("./holdout/probe.mjs")).probe({root,api,waitFor,binary});
+      else if (holdout) await require("./holdout/generate.cjs")({root,api,waitFor,binary});
+      else await require("./evaluate.cjs")({real,root,api,sql,escaped,waitFor,submit,review});
+      return;
+    }
     if (process.argv.includes("--e2e-only")) {
       await startBackend();
       await checkPlaywrightWorkflow();
@@ -715,7 +907,10 @@ async function run() {
       await checkFullHistory();
     }
     await checkAcceptedSource();
-    if (!onlyBrowser) await checkRepairs();
+    if (!onlyBrowser) {
+      await checkRepairs();
+      await checkAssist();
+    }
     if (onlyBrowser || process.argv.includes("--browser")) {
       await require("../mcp/browser-check.cjs")(webPort, scratch, firstSource, !onlyBrowser);
     }
