@@ -174,7 +174,7 @@ function PracticeList({ session, takenAt, now, busy, onAction, notificationPermi
               {item.skipped ? "撤销跳过" : "暂停"}</button>}
           </div>
         </div>
-        <Assist key={session.id+"/"+item.position} id={session.id} position={item.position} />
+        <Assist key={session.id+"/"+item.position} id={session.id} position={item.position} nextModel={reviewModel} />
         <Review id={session.id} position={item.position} contest={item.contest} nextModel={reviewModel} />
       </article>;
     })}

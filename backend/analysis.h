@@ -22,6 +22,8 @@ public:
     JsonValue assist(std::int64_t session, int position, const JsonValue &body);
 
 private:
+    static bool selectCloudModel(Database &tx);
+    std::string beginAssistDispatch(std::int64_t run);
     void runAssist(std::int64_t run, const JsonValue &item, const JsonValue &input, JsonValue params);
     void analyze(std::int64_t session, int position, std::int64_t attempt);
     std::string beginCloudDispatch(std::int64_t session, int position, std::int64_t attempt);

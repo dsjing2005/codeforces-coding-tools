@@ -342,11 +342,11 @@ export function ModelSettings({ model, busy, onBind, onUnbind }: {
   }
 
   return <section className="panel sync-panel">
-    <h2>复盘模型</h2>
-    <p role="status">新复盘将使用的模型　{modelLabel(model)}</p>
+    <h2>AI 模型</h2>
+    <p role="status">提示、题解和复盘将使用　{modelLabel(model)}</p>
     <details className="review-materials">
       <summary>{cloud ? "管理 DeepSeek API Key" : "绑定 DeepSeek API Key"}</summary>
-      <p>云端复盘会把题面、笔记、追问答案、首次提交的完整源码和后续提交到首次 AC 的改动发送给 DeepSeek，并消耗该账户的 API 额度。切换设置只影响新任务。解绑会取消尚未发送的云端任务。</p>
+      <p>绑定后，提示、题解和复盘都会消耗 DeepSeek API 额度。题卡提示和题解只发送题面材料。复盘还会发送笔记、追问答案、首次提交的完整源码和后续提交到首次 AC 的改动。解绑会取消尚未发送的云端任务，更新 Key 会取消尚未发送的提示和题解。</p>
       <form className="review-form" onSubmit={(event) => void bind(event)} autoComplete="off">
         <label>DeepSeek API Key <input type="password" autoComplete="new-password" value={key}
           onChange={(event) => setKey(event.target.value)} maxLength={256} disabled={busy} required /></label>

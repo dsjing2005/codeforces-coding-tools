@@ -6,9 +6,6 @@
 #include <chrono>
 #include <thread>
 #include <windows.h>
-#ifdef CF_SOLVER_TRACE
-#include "../tests/holdout/output_profile.h"
-#endif
 
 namespace {
 
@@ -176,6 +173,8 @@ JsonValue LocalReviewModel::complete(const std::string &model, const ReviewPromp
     return parseDecision(reply ? completionChoice(*reply) : JsonValue{}, "本地模型返回的分析格式有误");
 }
 
+static JsonValue parseAssistReply(const std::shared_ptr<JsonValue> &reply, const JsonValue &params, JsonValue &metrics);
+
 JsonValue LocalReviewModel::assist(const ReviewPrompt &prompt, const JsonValue &params, JsonValue &metrics) {
     waitUntilReady(localReviewModel);
     auto body = completionBody(localReviewModel, prompt.instructions, prompt.material, params["max_tokens"].asInt());
@@ -193,6 +192,10 @@ JsonValue LocalReviewModel::assist(const ReviewPrompt &prompt, const JsonValue &
     const auto reply = response->getJsonObject();
     if (response->statusCode()!=drogon::k200OK || !reply || !reply->isObject())
         throw ApiError(502, "本地模型拒绝请求，请检查上下文长度和模型服务");
+    return parseAssistReply(reply, params, metrics);
+}
+
+static JsonValue parseAssistReply(const std::shared_ptr<JsonValue> &reply, [[maybe_unused]] const JsonValue &params, JsonValue &metrics) {
     const auto &choice = completionChoice(*reply);
     const auto &usage = (*reply)["usage"];
     if (usage.isObject()) for (const auto *key : {"prompt_tokens","completion_tokens"})
@@ -201,32 +204,12 @@ JsonValue LocalReviewModel::assist(const ReviewPrompt &prompt, const JsonValue &
         const auto reason = choice["finish_reason"].asString();
         metrics["finish"] = reason=="stop" || reason=="length" ? reason : "other";
     }
-#ifdef CF_SOLVER_THINKING
-    if (params["enable_thinking"].asBool() && choice["message"].isObject()) {
-        // Only retain counters. Never serialize or log the reasoning text.
-        const auto &message=choice["message"];
-        for (const auto *key : {"reasoning_content","content"})
-            if (message[key].isString())
-                metrics[std::string(key)+"_bytes"]=static_cast<Json::UInt64>(message[key].asString().size());
-        if (usage.isObject() && usage["completion_tokens_details"].isObject()) {
-            const auto &n=usage["completion_tokens_details"]["reasoning_tokens"];
-            if (n.isUInt()) metrics["reasoning_tokens"]=n;
-        }
-        const auto &timings=(*reply)["timings"];
-        if (timings.isObject()) for (const auto *key : {"reasoning_ms","predicted_ms","prompt_ms"})
-            if (timings[key].isNumeric()) metrics[key]=timings[key];
-    }
-#endif
-#ifdef CF_SOLVER_TRACE
-    if (params["max_tokens"]==4096 && choice["message"].isObject() && choice["message"]["content"].isString())
-        metrics["profile"]=outputProfile(choice["message"]["content"].asString());
-#endif
     if (metrics["finish"]=="length") throw ApiError(422, "输出已截断，未保存不完整结果");
     if (metrics["finish"]!="stop") throw ApiError(502, "模型没有正常结束，请重试");
     if (!choice["message"].isObject() || !choice["message"]["content"].isString() ||
         choice["message"]["content"].asString().find_first_not_of(" \t\r\n")==std::string::npos)
-        throw ApiError(502, "本地模型返回空内容");
-    return parseDecision(choice, "本地模型返回的 JSON 格式无效");
+        throw ApiError(502, "模型返回空内容");
+    return parseDecision(choice, "模型返回的 JSON 格式无效");
 }
 
 DeepSeekReviewModel::DeepSeekReviewModel(trantor::EventLoop *loop)
@@ -243,7 +226,7 @@ void DeepSeekReviewModel::checkKey(const std::string &key, const std::string &mo
         throw ApiError(502, "DeepSeek 返回了无效的模型列表，请稍后重试");
     }
     if (!includesModel(*data, model)) {
-        throw ApiError(422, "该 DeepSeek API Key 无法访问复盘所需的模型");
+        throw ApiError(422, "该 DeepSeek API Key 无法访问所需的模型");
     }
 }
 
@@ -254,21 +237,38 @@ std::optional<JsonValue> DeepSeekReviewModel::complete(const std::string &model,
     if (prompt.schema["properties"].isMember("practice")) example["practice"] = "";
     const auto system = prompt.instructions + "\n严格使用这个 JSON Schema：" + encodeJson(prompt.schema) +
         "\nJSON 格式示例：" + encodeJson(example);
-    auto body = completionBody(model, system, prompt.material, 1400);
-    body["thinking"]["type"] = "disabled";
-    body["response_format"]["type"] = "json_object";
-    auto request = drogon::HttpRequest::newHttpJsonRequest(body);
-    request->setMethod(drogon::Post);
-    request->setPath("/chat/completions");
-    const auto key = beginDispatch();
-    if (key.empty()) return std::nullopt;
-    request->addHeader("Authorization", "Bearer " + key);
-    const auto [result, response] = client_->sendRequest(request, 110);
-    checkDeepSeekResponse(result, response, true);
+    const auto response = send(completionBody(model, system, prompt.material, 1400), 110, beginDispatch);
+    if (!response) return std::nullopt;
     const auto reply = response->getJsonObject();
     const auto &choice = reply ? completionChoice(*reply) : JsonValue{};
     if (!choice.isObject() || choice["finish_reason"] != "stop") {
         throw ApiError(502, "DeepSeek 未返回完整的复盘结果，请重试");
     }
     return parseDecision(choice, "DeepSeek 返回的分析格式有误，请重试");
+}
+
+std::optional<JsonValue> DeepSeekReviewModel::assist(const ReviewPrompt &prompt, const JsonValue &params,
+        JsonValue &metrics, const std::function<std::string()> &beginDispatch) {
+    const auto system = prompt.instructions + "\n严格按此 JSON Schema 返回一个 JSON 对象：" + encodeJson(prompt.schema);
+    const auto response = send(completionBody(deepSeekReviewModel, system, prompt.material,
+        params["max_tokens"].asInt()), params["timeout"].asInt(), beginDispatch);
+    if (!response) return std::nullopt;
+    const auto reply = response->getJsonObject();
+    if (!reply || !reply->isObject()) throw ApiError(502, "DeepSeek 返回的响应格式无效");
+    return parseAssistReply(reply, params, metrics);
+}
+
+drogon::HttpResponsePtr DeepSeekReviewModel::send(JsonValue body, int timeout,
+        const std::function<std::string()> &beginDispatch) {
+    body["thinking"]["type"] = "disabled";
+    body["response_format"]["type"] = "json_object";
+    auto request = drogon::HttpRequest::newHttpJsonRequest(body);
+    request->setMethod(drogon::Post);
+    request->setPath("/chat/completions");
+    const auto key = beginDispatch();
+    if (key.empty()) return nullptr;
+    request->addHeader("Authorization", "Bearer " + key);
+    const auto [result, response] = client_->sendRequest(request, timeout);
+    checkDeepSeekResponse(result, response, true);
+    return response;
 }

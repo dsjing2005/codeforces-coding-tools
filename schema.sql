@@ -261,6 +261,7 @@ CREATE TABLE IF NOT EXISTS practice_assist_runs (
     FOREIGN KEY (session_id,position) REFERENCES practice_items(session_id,position),
     UNIQUE (session_id,position,request_key)
 );
+ALTER TABLE practice_assist_runs ADD COLUMN IF NOT EXISTS cloud_sent_at timestamptz;
 CREATE UNIQUE INDEX IF NOT EXISTS assist_active ON practice_assist_runs(session_id,position,level)
     WHERE state IN ('queued','running');
 CREATE INDEX IF NOT EXISTS assist_recent ON practice_assist_runs(session_id,position,level,id DESC);

@@ -119,14 +119,7 @@ LocalModelProcess::LocalModelProcess(int port) : handles_(std::make_unique<Handl
     auto arguments = L"\"" + executable.wstring() + L"\" -m \"" + weights.wstring() +
         L"\" --host 127.0.0.1 --port " + std::to_wstring(port) +
         L" --alias qwen-feedback -c 16384 -np 1 -ngl 99 -b 512 -ub 256 --no-webui";
-#ifdef CF_SOLVER_THINKING
-    arguments += L" --reasoning on --reasoning-format deepseek";
-#ifdef CF_THINKING_PROBE
-    arguments += L" --reasoning-budget 1024";
-#endif
-#else
     arguments += L" --reasoning off";
-#endif
     auto environment = modelEnvironment();
     if (!CreateProcessW(executable.c_str(), arguments.data(), nullptr, nullptr, TRUE,
                         EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,

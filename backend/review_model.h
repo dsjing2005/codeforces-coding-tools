@@ -43,7 +43,10 @@ public:
     // The callback grants a one-time dispatch only after the database records it.
     std::optional<JsonValue> complete(const std::string &model, const ReviewPrompt &prompt,
                                       const std::function<std::string()> &beginDispatch);
+    std::optional<JsonValue> assist(const ReviewPrompt &prompt, const JsonValue &params, JsonValue &metrics,
+                                    const std::function<std::string()> &beginDispatch);
 
 private:
+    drogon::HttpResponsePtr send(JsonValue body, int timeout, const std::function<std::string()> &beginDispatch);
     drogon::HttpClientPtr client_;
 };

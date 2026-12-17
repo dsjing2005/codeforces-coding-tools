@@ -1,14 +1,17 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { call, usePolling } from "./api";
+import type { ModelSelection } from "./Review";
 
 type Run = {
   id: string; level: number; state: "queued" | "running" | "done" | "failed";
   result: Record<string,string> | null; resultSource: string | null; stale: boolean;
   ms: number | null; metrics: { prompt_tokens?: number; completion_tokens?: number };
-  error: string | null; version: string; source: string;
+  error: string | null; version: string; source: string; model: string; resultModel: string | null;
 };
 const pending = (run: Run) => run.state === "queued" || run.state === "running";
 const origin = (value: string | null) => value === "manual" ? "手动题面" : "官方题面";
+const modelLabel = (name: string | null) => name === "qwen-feedback" ? "本地 Qwen" :
+  name === "deepseek-flash" ? "云端 DeepSeek" : name || "未记录";
 
 function Solution({ result }: {result: Record<string,string>}) {
   const [notice, setNotice] = useState("");
@@ -31,17 +34,12 @@ function Solution({ result }: {result: Record<string,string>}) {
   </div>;
 }
 
-export function Assist({id, position}: {id: string; position: number}) {
+export function Assist({id, position, nextModel}: {id: string; position: number; nextModel: ModelSelection}) {
+  const nextLabel = modelLabel(nextModel.name);
   const [runs, setRuns] = useState<Run[]>([]);
   const [ready, setReady] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const [progress, setProgress] = useState("");
-  const [manual, setManual] = useState(false);
-  const [description, setDescription] = useState("");
-  const [input, setInput] = useState("");
-  const [output, setOutput] = useState("");
-  const [examples, setExamples] = useState([{input:"",output:""}]);
   const [show, setShow] = useState(false);
   const sequence = useRef(0);
   const read = useCallback(async () => {
@@ -64,8 +62,7 @@ export function Assist({id, position}: {id: string; position: number}) {
     ++sequence.current;
     try {
       await call("/api/assist", {id,position,key:crypto.randomUUID(),level,role:level?"hint":"solver",
-        ...(level ? {progress} : {}),
-        ...(manual ? {manual:{description,input,output,examples:examples.filter(x=>x.input||x.output)}} : {})});
+        expectedModel:nextModel.name});
       if (!level) setShow(true);
       await read();
     } catch (e) {
@@ -80,13 +77,13 @@ export function Assist({id, position}: {id: string; position: number}) {
     return <div className="assist-result" key={run.level}>
       <div className="action-inline">
         <strong>{run.level ? run.level+" 级提示" : "完整题解"}</strong>
-        <small className="muted">{origin(run.source)} · {run.version}</small>
-        {pending(run) ? <span role="status">{run.state==="queued"?"排队中…":"本地生成中…"}</span> :
+        <small className="muted">{modelLabel(run.model)} · {origin(run.source)} · {run.version}</small>
+        {pending(run) ? <span role="status">{run.state==="queued"?"排队中…":"生成中…"}</span> :
           <button className="button small subtle" disabled={disabled} onClick={()=>void request(run.level)}>
-            {run.error ? "重试" : "重新生成"}</button>}
+            {run.error ? "重试" : "重新生成"} · {nextLabel}</button>}
       </div>
       {run.error && <p role="alert" className="notice">{run.error}</p>}
-      {run.stale && <p>以下为上次成功结果（{origin(run.resultSource)}），可能已过期。</p>}
+      {run.stale && <p>以下为上次成功结果（{modelLabel(run.resultModel)} · {origin(run.resultSource)}），可能已过期。</p>}
       {run.result && (run.level ? <>
         <p className="review-text">{run.result.hint}</p>
         <p className="review-text"><b>自测</b>　{run.result.question}</p>
@@ -94,33 +91,14 @@ export function Assist({id, position}: {id: string; position: number}) {
       {!pending(run) && <small className="muted">本次耗时 {run.ms===null?"未知":(run.ms/1000).toFixed(1)+" 秒"} · 输入 / 输出 token　{run.metrics.prompt_tokens??"未知"} / {run.metrics.completion_tokens??"未知"}</small>}
     </div>;
   }
-  return <section className="assist" aria-label="本地解题辅助">
+  return <section className="assist" aria-label="解题辅助">
     <div className="action-inline">
       {next && <button className="button small" disabled={disabled || hints.some(h=>h.state!=="done")}
-        onClick={()=>void request(next)}>{next===1?"给我提示":"再提示一点"} · 本地 Qwen</button>}
+        onClick={()=>void request(next)}>{next===1?"给我提示":"再提示一点"} · {nextLabel}</button>}
       <button className="button small subtle" disabled={disabled}
         onClick={()=>solver ? setShow(!show) : void request(0)}>
-        {show && solver ? "收起题解" : "查看完整题解"} · 本地 Qwen</button>
+        {show && solver ? "收起题解" : "查看完整题解"} · {solver ? modelLabel(solver.model) : nextLabel}</button>
     </div>
-    <details className="assist-input">
-      <summary>补充进度或手动题面</summary>
-      <div className="review-form">
-        <label>我想到哪了（仅用于本次提示，不保存到复盘）
-          <textarea rows={2} maxLength={600} value={progress} onChange={e=>setProgress(e.target.value)}/></label>
-        <label><span><input type="checkbox" checked={manual} onChange={e=>setManual(e.target.checked)}/> 使用手动题面，不覆盖官方缓存</span></label>
-        {manual && <>
-          <small>仅填写题面材料，包括约束和图片中的必要条件。请勿粘贴题解或提交代码。</small>
-          <label>题目描述与约束<textarea rows={4} value={description} onChange={e=>setDescription(e.target.value)}/></label>
-          <label>输入格式<textarea value={input} onChange={e=>setInput(e.target.value)}/></label>
-          <label>输出格式<textarea value={output} onChange={e=>setOutput(e.target.value)}/></label>
-          {examples.map((sample,i) => <div key={i} className="assist-example">
-            {(["input","output"] as const).map(k=><label key={k}>样例 {i+1} {k==="input"?"输入":"输出"}
-              <textarea value={sample[k]} onChange={e=>setExamples(examples.map((s,j)=>j===i?{...s,[k]:e.target.value}:s))}/></label>)}
-          </div>)}
-          <button className="button small" onClick={()=>setExamples([...examples,{input:"",output:""}])}>添加样例</button>
-        </>}
-      </div>
-    </details>
     {error && <div className="notice" role="alert">{error} <button className="button small" onClick={()=>void read()}>刷新进度</button></div>}
     {hints.map(render)}
     {solver && show && render(solver)}

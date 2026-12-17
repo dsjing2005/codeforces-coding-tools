@@ -1,7 +1,0 @@
-{
-  "name": "cf-offline-judge",
-  "private": true,
-  "type": "module",
-  "scripts": { "test": "node test.mjs", "judge": "node judge.mjs" },
-  "dependencies": { "@live-codes/clang-wasm": "0.3.0" }
-}

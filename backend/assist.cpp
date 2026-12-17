@@ -5,16 +5,8 @@
 #include <regex>
 
 namespace {
-#ifdef CF_SOLVER_COMPACT
-constexpr auto version = "assist-compact-v1";
-#else
 constexpr auto version = "assist-v1";
-#endif
-#ifdef CF_SOLVER_8192
-constexpr int solverTokens = 8192;
-#else
 constexpr int solverTokens = 4096;
-#endif
 
 std::string digest(const std::string &text) {
     unsigned char bytes[SHA256_DIGEST_LENGTH];
@@ -30,14 +22,14 @@ bool validText(const JsonValue &v, size_t limit, bool optional = false) {
 }
 
 JsonValue fields(const JsonValue &src) {
-    if (!src.isObject()) throw ApiError(422, "未获取官方题面，请手动补充完整题目、约束和输入输出");
+    if (!src.isObject()) throw ApiError(422, "未获取官方题面，请稍后重试");
     if (src["interactive"] == true) throw ApiError(422, "当前不支持交互题");
-    if (src["missingImage"] == true) throw ApiError(422, "题面含图片，请手动补充图中条件");
+    if (src["missingImage"] == true) throw ApiError(422, "题面含图片，暂时无法读取图中条件");
     if (src["incomplete"] == true || src["truncated"] == true)
-        throw ApiError(422, "题面或样例不完整，请手动补全");
+        throw ApiError(422, "题面或样例不完整，暂时无法生成");
     JsonValue statement(Json::objectValue);
     for (const auto *key : {"description","input","output"}) {
-        if (!validText(src[key], 48000)) throw ApiError(422, "请补全题目描述、约束及输入输出格式");
+        if (!validText(src[key], 48000)) throw ApiError(422, "题目描述或输入输出格式不完整，无法自动补全");
         statement[key] = src[key];
     }
     for (const auto *key : {"time-limit","memory-limit"})
@@ -47,7 +39,7 @@ JsonValue fields(const JsonValue &src) {
     examples = JsonValue(Json::arrayValue);
     for (const auto &sample : src["examples"]) {
         if (!sample.isObject() || !validText(sample["input"],48000,true) || !validText(sample["output"],48000))
-            throw ApiError(422, "请补全每组样例输入和输出");
+            throw ApiError(422, "样例输入或输出不完整");
         JsonValue pair;
         pair["input"] = sample["input"];
         pair["output"] = sample["output"];
@@ -85,11 +77,6 @@ ReviewPrompt makeAssistPrompt(const JsonValue &sections, int level, const std::s
         rules += "独立给出简洁题解。observation关键观察，algorithm算法，proof可核查的正确性证明，"
                  "time和space分别为复杂度，code是完整可编译的GNU C++17源码，含头文件和main，无Markdown围栏。"
                  "检查最小合法值、严格边界、溢出和复杂度，boundaries给出具体边界输入及预期输出，不能声称已运行。";
-#ifdef CF_SOLVER_COMPACT
-        rules += "仅写最终解法，不复述题目，不讨论备选方案，不重复句子。algorithm在150字内说明步骤，"
-                 "boundaries只写两个极小合法输入及对应输出，不展开计算。observation一句，proof用三句以内论证。"
-                 "time和space只写大O表达式。code仅写一份完整程序，不写解释性注释。";
-#endif
         for (auto key : {"observation","algorithm","proof","time","space","code","boundaries"}) add(key);
     }
     Json::StreamWriterBuilder writer;
@@ -137,10 +124,11 @@ JsonValue AnalysisRunner::assistStatus(std::int64_t session, int position) {
                 'state',a.state,'error',a.error,'source',a.source,'model',a.model,'version',a.version,
                 'fingerprint',a.fingerprint,'params',a.params,'metrics',a.metrics,
                 'ms',round(extract(epoch FROM a.finished_at-a.started_at)*1000),
-                'result',good.result,'resultSource',good.source,'stale',coalesce(good.id<>a.id OR good.version<>$3,false))
+                'result',good.result,'resultSource',good.source,'resultModel',good.model,
+                'stale',coalesce(good.id<>a.id OR good.version<>$3,false))
                 ORDER BY a.level)
             FROM latest a LEFT JOIN LATERAL (
-                SELECT id,result,source,version FROM practice_assist_runs r
+                SELECT id,result,source,model,version FROM practice_assist_runs r
                 WHERE r.session_id=a.session_id AND r.position=a.position AND r.level=a.level AND r.state='done'
                 ORDER BY id DESC LIMIT 1
             ) good ON true
@@ -162,17 +150,11 @@ JsonValue AnalysisRunner::assist(std::int64_t session, int position, const JsonV
         throw ApiError(400,"提示级别、模式或进度无效");
     for (const auto &name : body.getMemberNames())
         if (name!="id" && name!="position" && name!="role" && name!="level" && name!="key" &&
-            name!="manual" && name!="progress") throw ApiError(400,"不支持的请求参数");
+            name!="manual" && name!="progress" && name!="expectedModel") throw ApiError(400,"不支持的请求参数");
     const bool manual = body.isMember("manual");
     if (manual && !body["manual"].isObject()) throw ApiError(400,"手工题面格式错误");
     JsonValue params = decodeJson(R"({"seed":42,"temperature":0,"enable_thinking":false,"context":16384})");
     params["max_tokens"] = level ? 384 : solverTokens;
-#ifdef CF_SOLVER_THINKING
-    params["enable_thinking"] = level==0;
-#ifdef CF_THINKING_PROBE
-    if (!level) params["reasoning_budget"]=1024;
-#endif
-#endif
     params["timeout"] = level ? 60 : 240;
     const auto key = body["key"].asString();
     JsonValue item;
@@ -199,11 +181,22 @@ JsonValue AnalysisRunner::assist(std::int64_t session, int position, const JsonV
         }
         if (tx.execSqlSync("SELECT count(*) FROM practice_assist_runs WHERE state IN ('queued','running')")[0][0].as<int>()>=3 ||
             worker_.getTaskCount()>=6) throw ApiError(429,"模型队列繁忙，请稍后重试");
+        const bool cloud = selectCloudModel(tx);
+        const auto model = cloud ? deepSeekReviewModel : localReviewModel;
+        if (body.isMember("expectedModel") && body["expectedModel"]!=model)
+            throw ApiError(409,"模型设置已变更，请核对按钮上的模型后重试");
+        if (cloud) {
+            params.removeMember("seed");
+            params.removeMember("context");
+            params.removeMember("reasoning_budget");
+            params["enable_thinking"] = false;
+            params["response_format"] = "json_object";
+        }
         enqueue = true;
         return tx.execSqlSync(R"(
             INSERT INTO practice_assist_runs(session_id,position,level,role,request_key,model,version,source,params)
             VALUES($1,$2::integer,$3::integer,$4,$5,$6,$7,$8,$9::jsonb) RETURNING id
-        )",session,position,level,level ? "hint":"solver",key,localReviewModel,version,
+        )",session,position,level,level ? "hint":"solver",key,model,version,
             manual ? "manual":"official",encodeJson(params))[0][0].as<std::int64_t>();
     });
     if (enqueue) worker_.runTaskInQueue([this,id,item,body,params] { runAssist(id,item,body,params); });
@@ -215,11 +208,14 @@ JsonValue AnalysisRunner::assist(std::int64_t session, int position, const JsonV
 void AnalysisRunner::runAssist(std::int64_t run, const JsonValue &item, const JsonValue &input, JsonValue params) {
     JsonValue metrics(Json::objectValue), result;
     std::string error;
+    bool dispatched = false;
     try {
-        if (db_.execSqlSync(R"(
+        const auto claimed = db_.execSqlSync(R"(
             UPDATE practice_assist_runs SET state='running',started_at=clock_timestamp()
-            WHERE id=$1 AND state='queued' RETURNING id
-        )",run).empty()) return;
+            WHERE id=$1 AND state='queued' RETURNING model
+        )",run);
+        if (claimed.empty()) return;
+        const auto model = claimed[0][0].as<std::string>();
         if (item["interactive"].asBool()) throw ApiError(422,"暂不支持交互题");
         const auto sections = input.isMember("manual") ? input["manual"] :
             sync_.problemStatement(item["problem"].asInt64(),item["contest"].asInt64(),item["idx"].asString());
@@ -227,21 +223,33 @@ void AnalysisRunner::runAssist(std::int64_t run, const JsonValue &item, const Js
         const auto prompt = makeAssistPrompt(sections,level,input.get("progress","").asString());
         const auto hash = digest(prompt.instructions+"\n"+prompt.material);
         db_.execSqlSync("UPDATE practice_assist_runs SET fingerprint=$2 WHERE id=$1",run,hash);
-        // UTF-8 byte bound is conservative for the byte-fallback tokenizer. Leave template headroom.
-        if (prompt.material.size()+prompt.instructions.size()+512+params["max_tokens"].asUInt()>16384)
-            throw ApiError(422,"完整材料超出本地上下文预算，请精简表述并保留所有约束与样例");
-        auto candidate = localModel_.assist(prompt,params,metrics);
+        JsonValue candidate;
+        if (model == deepSeekReviewModel) {
+            if (prompt.material.size()>65536) throw ApiError(422,"完整题面超过云端请求的材料预算");
+            auto reply = cloudModel_.assist(prompt,params,metrics,[&] {
+                auto key = beginAssistDispatch(run);
+                dispatched = !key.empty();
+                return key;
+            });
+            if (!reply) return;
+            candidate = std::move(*reply);
+        } else if (model == localReviewModel) {
+            // Conservative UTF-8 bound for the local byte-fallback tokenizer.
+            if (prompt.material.size()+prompt.instructions.size()+512+params["max_tokens"].asUInt()>16384)
+                throw ApiError(422,"完整材料超出本地上下文预算");
+            candidate = localModel_.assist(prompt,params,metrics);
+        } else throw ApiError(409,"任务模型不可用，请重新生成");
         validateAssist(candidate,prompt.schema,level);
         candidate.removeMember("missing");
         if (!level) candidate["verification"] = "not_run";
         result = std::move(candidate);
     } catch (const ApiError &e) { error = e.what(); }
-      catch (...) { error = "暂时无法完成本地任务，请重试"; }
+      catch (...) { error = dispatched ? "云端调用中断，结果未知。云端重试可能再次产生费用。" : "暂时无法完成任务，请重试"; }
     try {
         db_.execSqlSync(R"(
             UPDATE practice_assist_runs SET state=$2,result=nullif($3::jsonb,'null'::jsonb),
                 error=nullif($4,''),metrics=$5::jsonb,finished_at=clock_timestamp()
             WHERE id=$1 AND state='running'
         )",run,error.empty() ? "done":"failed",encodeJson(result),error,encodeJson(metrics));
-    } catch (...) { LOG_WARN << "Unable to finalize local assist job."; }
+    } catch (...) { LOG_WARN << "Unable to finalize assist job."; }
 }
