@@ -1,5 +1,6 @@
 #include "common.h"
 #include "analysis.h"
+#include "dashboard.h"
 #include "practice.h"
 #include "sync.h"
 
@@ -125,14 +126,25 @@ int main(int argc, char **argv) {
         route("/api/analytics", drogon::Get, work, port, [&](const Request &) {
             return queryJson(*database, "SELECT report FROM learning_analytics");
         });
-        route("/api/dashboard", drogon::Get, work, port, [&](const Request &) {
-            auto body = dashboard(*database);
+        route("/api/records", drogon::Get, work, port, [&](const Request &request) {
+            const auto page = request->getParameter("page");
+            if (page.empty() || page.size() > 7 || page.find_first_not_of("0123456789") != std::string::npos ||
+                std::stoi(page) < 1) {
+                throw ApiError(400, "无效的页码");
+            }
+            const auto type = request->getParameter("type");
+            return recordPage(*database, type, std::stoi(page),
+                              request->getParameter("q"), request->getParameter("day"),
+                              request->getParameter(type == "reviews" ? "status" : "verdict"));
+        });
+        route("/api/dashboard", drogon::Get, work, port, [&](const Request &request) {
+            auto body = dashboard(*database, request->getParameter("history") != "0",
+                                  request->getParameter("coverage") != "0");
             body["job"] = sync.progress();
-            body["sourceConfigured"] = sourceAuthorizationConfigured(*database);
-            const bool cloud = analysis.deepSeekConfigured();
-            body["reviewModel"] = cloud ? "deepseek" : "local";
-            body["reviewModelName"] = cloud ? deepSeekReviewModel : localReviewModel;
             return body;
+        });
+        route("/api/coverage", drogon::Get, work, port, [&](const Request &) {
+            return practiceCoverage(*database);
         });
         route("/api/review-model", drogon::Post, work, port, [&](const Request &request) {
             const auto &body = *request->getJsonObject();
@@ -167,7 +179,17 @@ int main(int argc, char **argv) {
         }, 202);
         route("/api/review", drogon::Get, work, port, [&](const Request &request) {
             return analysis.status(parseSession(request->getParameter("id")),
-                                   parsePosition(request->getParameter("position")));
+                                   parsePosition(request->getParameter("position")),
+                                   request->getParameter("pendingAttempt"));
+        });
+        route("/api/review/cancel", drogon::Post, work, port, [&](const Request &request) {
+            const auto &body = *request->getJsonObject();
+            if (!body["id"].isString() || !body["position"].isInt() ||
+                body["position"].asInt()<1 || body["position"].asInt()>4 || !body["attempt"].isString()) {
+                throw ApiError(400, "无效的复盘任务");
+            }
+            return analysis.cancel(parseSession(body["id"].asString()), body["position"].asInt(),
+                                   parseId(body["attempt"].asString(), "无效的复盘任务编号"));
         });
         route("/api/review/source", drogon::Get, work, port, [&](const Request &request) {
             return analysis.acceptedSource(parseSession(request->getParameter("id")),
@@ -178,13 +200,14 @@ int main(int argc, char **argv) {
             const auto &body = *request->getJsonObject();
             if (!body["id"].isString() || !body["position"].isInt() ||
                 !body["action"].isString() || !body["text"].isString() ||
-                (body.isMember("reflection") && !body["reflection"].isString())) {
+                (body.isMember("reflection") && !body["reflection"].isString()) ||
+                (body.isMember("expected") && !body["expected"].isObject())) {
                 throw ApiError(400, "无效的复盘请求");
             }
             const auto reflection = body.isMember("reflection")
                 ? std::optional<std::string>(body["reflection"].asString()) : std::nullopt;
             return analysis.request(parseSession(body["id"].asString()), body["position"].asInt(),
-                                    body["action"].asString(), body["text"].asString(), reflection);
+                                    body["action"].asString(), body["text"].asString(), reflection, body["expected"]);
         }, 202);
         route("/api/contests", drogon::Get, work, port, [&](const Request &) {
             return sync.contests();
@@ -220,12 +243,14 @@ int main(int argc, char **argv) {
             const auto &body = *request->getJsonObject();
             if (!body["id"].isString() || !body["action"].isString() ||
                 (!body["position"].isNull() && !body["position"].isInt()) ||
+                (!body["expectLast"].isNull() && !body["expectLast"].isBool()) ||
                 (body["action"].asString() == "reflection" && !body["reflection"].isString())) {
                 throw ApiError(400, "无效的练习操作");
             }
             const auto action = body["action"].asString();
             return updatePractice(*database, parseSession(body["id"].asString()), body["position"].asInt(),
-                                  action, action == "reflection" ? body["reflection"].asString() : "");
+                                  action, action == "reflection" ? body["reflection"].asString() : "",
+                                  body["expectLast"].isBool() ? std::optional{body["expectLast"].asBool()} : std::nullopt);
         });
 
         app.registerBeginningAdvice([&] {

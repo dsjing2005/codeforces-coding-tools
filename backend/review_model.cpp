@@ -213,13 +213,14 @@ static JsonValue parseAssistReply(const std::shared_ptr<JsonValue> &reply, [[may
 }
 
 DeepSeekReviewModel::DeepSeekReviewModel(trantor::EventLoop *loop)
-    : client_(drogon::HttpClient::newHttpClient(deepSeekOrigin(), loop)) {}
+    : client_(drogon::HttpClient::newHttpClient(deepSeekOrigin(), loop)),
+      keyClient_(drogon::HttpClient::newHttpClient(deepSeekOrigin(), loop)) {}
 
 void DeepSeekReviewModel::checkKey(const std::string &key, const std::string &model) {
     auto request = drogon::HttpRequest::newHttpRequest();
     request->setPath("/models");
     request->addHeader("Authorization", "Bearer " + key);
-    const auto [result, response] = client_->sendRequest(request, 15);
+    const auto [result, response] = keyClient_->sendRequest(request, 15);
     checkDeepSeekResponse(result, response, false);
     const auto data = response->getJsonObject();
     if (!data || !data->isObject() || !(*data)["data"].isArray()) {

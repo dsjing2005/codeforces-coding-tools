@@ -15,8 +15,23 @@ constexpr int maxRatingWindow = 600;
 enum class Outcome { neutral, easy, blocked };
 
 struct Performance {
-    int rating;
+    std::string topic;
     Outcome outcome;
+};
+
+struct TopicResults {
+    std::string topic;
+    int sample = 0;
+    int blocked = 0;
+};
+
+struct PracticePlan {
+    int base;
+    int target;
+    int sample = 0;
+    int easy = 0;
+    int blocked = 0;
+    std::vector<TopicResults> priorities;
 };
 
 struct Candidate {
@@ -41,7 +56,6 @@ struct FocusNote {
     std::int64_t diagnosisRun;
     std::string skill;
     bool exactMatchOnly = false;
-    bool lowerPriority = false;
     std::set<std::int64_t> previousVariants{};
 };
 
@@ -49,6 +63,7 @@ struct Selection {
     std::vector<Candidate> problems;
     FocusNote focus{};
     bool matchedSkill = false;
+    TopicResults reinforcement;
 };
 
 struct FocusMatch {
@@ -57,10 +72,10 @@ struct FocusMatch {
     bool matchedSkill;
 };
 
-int targetRating(int rating, const std::vector<Performance> &recent);
+PracticePlan planPractice(int base, const std::vector<Performance> &recent);
 std::optional<FocusMatch> findFocusMatch(const std::vector<Candidate> &candidates, int target,
                                         const std::set<std::string> &uncovered, const std::vector<FocusNote> &notes);
-Selection chooseFour(std::vector<Candidate> candidates, int target,
+Selection chooseFour(std::vector<Candidate> candidates, const PracticePlan &plan,
                      std::set<std::string> uncovered, const std::vector<FocusNote> &focusNotes);
 
 }  // namespace practice

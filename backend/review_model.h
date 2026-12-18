@@ -49,4 +49,5 @@ public:
 private:
     drogon::HttpResponsePtr send(JsonValue body, int timeout, const std::function<std::string()> &beginDispatch);
     drogon::HttpClientPtr client_;
+    drogon::HttpClientPtr keyClient_;
 };

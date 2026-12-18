@@ -17,9 +17,10 @@ public:
 
 private:
     std::pair<drogon::ReqResult, drogon::HttpResponsePtr> requestGet(
-        const std::string &path, const char *accept, double timeout,
+        const drogon::HttpClientPtr &client, const std::string &path, const char *accept, double timeout,
         const SourceCredentials *credentials = nullptr);
-    JsonValue get(const std::string &path, const SourceCredentials *credentials = nullptr);
+    JsonValue get(const drogon::HttpClientPtr &client, const std::string &path,
+                  const SourceCredentials *credentials = nullptr);
     void refreshContests();
     void run(const std::string &handle, bool full);
     void submissions(const std::string &handle, const SourceCredentials *credentials = nullptr,
@@ -30,6 +31,8 @@ private:
 
     Database &db_;
     drogon::HttpClientPtr api_;
+    drogon::HttpClientPtr contestApi_;
+    drogon::HttpClientPtr statementApi_;
     std::mutex apiMutex_;
     std::chrono::steady_clock::time_point lastRequest_;
     std::mutex mutex_;

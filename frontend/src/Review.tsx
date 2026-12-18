@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { call, usePolling } from "./api";
 
 type Evidence = { submissionId?: string; quote: string; side?: "-" | "+"; line?: number; source?: "reflection" | "answer" };
@@ -24,7 +24,7 @@ type Related = {
   topic: string; issueKey: string; problem: string; contest: number; index: string;
   session: string; position: number;
   variantStatus: "unassigned" | "assigned" | "attempted" | "accepted" | "skipped" | "blocked";
-  acceptedVariants: number; lowerPriority?: boolean;
+  acceptedVariants: number; roundAccepted: number; schedule: keyof typeof scheduleLabels;
   variantContest: number | null; variantIndex: string | null;
   variantTitle: string | null;
   skillLabel: string | null; variantSkillLabel: string | null;
@@ -35,6 +35,7 @@ type Related = {
 };
 type ReviewState = {
   state: "idle" | "queued" | "running" | "diagnosis" | "question" | "insufficient" | "failed" | "cancelled" | "cloud_unknown";
+  attempt?: string;
   model?: ModelSelection | null;
   cloudStarted?: boolean;
   reflection: string;
@@ -47,7 +48,7 @@ type ReviewState = {
   history: Related[];
 };
 
-const states: Record<ReviewState["state"], string> = {
+export const reviewStates: Record<ReviewState["state"], string> = {
   idle: "", queued: "排队中", running: "分析中", diagnosis: "诊断",
   question: "需要补充", insufficient: "证据不足", failed: "分析未完成",
   cancelled: "已取消", cloud_unknown: "云端调用中断",
@@ -59,6 +60,11 @@ const issueNames: Record<string, string> = {
 const variantStatus: Record<Related["variantStatus"], string> = {
   unassigned: "待安排补练", assigned: "已安排补练", attempted: "补练已提交", accepted: "补练已 AC",
   skipped: "补练已跳过", blocked: "补练多次未通过",
+};
+const scheduleLabels = {
+  ready: "可安排补练", pending: "先完成已布置的补练", complete: "本轮已完成，暂停追加",
+  topic_done: "已通过同主题题目", expired: "已超过 14 天补练期",
+  inactive: "历史诊断", superseded: "按同考点的较新诊断安排",
 };
 const submissionDate = new Intl.DateTimeFormat("zh-CN", { timeZone: "Asia/Shanghai", dateStyle: "short", timeStyle: "short" });
 
@@ -135,39 +141,106 @@ function Materials({ perception, id, position }: ReviewLocation & { perception: 
   </details>;
 }
 
-type ReviewProps = ReviewLocation & { contest: number; nextModel: ModelSelection };
+type ReviewProps = ReviewLocation & { contest: number; nextModel: ModelSelection; revision: string };
 
-function ReviewContent({ id, position, contest, nextModel }: ReviewProps) {
+type Draft = Partial<Record<"reflection" | "statement" | "answer", { base: string; text: string }>>;
+
+function readDraft(key: string): Draft {
+  try {
+    const stored = JSON.parse(sessionStorage.getItem(key) ?? "{}");
+    const draft: Draft = {};
+    for (const field of ["reflection", "statement", "answer"] as const) {
+      const value = stored?.[field];
+      if (typeof value?.text === "string" && typeof value.base === "string") draft[field] = value;
+    }
+    return draft;
+  } catch {
+    return {};
+  }
+}
+
+type PendingReview = { pending: true; attempt: string; state: "queued" | "running"; cloudStarted: boolean };
+
+function ReviewContent({ id, position, contest, nextModel, draft, updateDraft, storageError, revision, expanded }: ReviewProps & {
+  draft: Draft; updateDraft: (next: Draft) => void; storageError: boolean; expanded: boolean;
+}) {
   const [review, setReview] = useState<ReviewState | null>(null);
-  const [reflectionDraft, setReflection] = useState<string | null>(null);
-  const [statementDraft, setStatement] = useState<string | null>(null);
-  const [answer, setAnswer] = useState("");
   const [busy, setBusy] = useState(false);
   const [saved, setSaved] = useState(false);
   const [error, setError] = useState("");
   const pending = review?.state === "queued" || review?.state === "running";
-  const read = useCallback(async () => {
-    setError("");
+  const sequence = useRef(0);
+  const read = useCallback(async (attempt?: string) => {
+    const request = ++sequence.current;
     try {
-      const state = await call<ReviewState>(`/api/review?id=${encodeURIComponent(id)}&position=${position}`);
-      setReview(state);
+      const params = new URLSearchParams({ id, position: String(position) });
+      if (attempt) params.set("pendingAttempt", attempt);
+      const state = await call<ReviewState | PendingReview>(`/api/review?${params}`);
+      if (request !== sequence.current) return;
+      if ("pending" in state) {
+        setReview(previous => previous?.attempt === state.attempt
+          ? { ...previous, state: state.state, cloudStarted: state.cloudStarted } : previous);
+      } else setReview(state);
       setError("");
     } catch (failure) {
-      setError((failure as Error).message);
+      if (request === sequence.current) setError((failure as Error).message);
     }
   }, [id, position]);
-  useEffect(() => { void read(); }, [read]);
-  usePolling(read, 2300, pending, false);
+  const lastRead = useRef<string | null>(null);
+  useEffect(() => {
+    if (!expanded || busy || pending || lastRead.current === revision) return;
+    lastRead.current = revision;
+    void read();
+  }, [read, revision, expanded, busy, pending]);
+  useEffect(() => () => { ++sequence.current; lastRead.current = null; }, [read]);
+  const poll = useCallback(() => read(review?.attempt), [read, review?.attempt]);
+  usePolling(poll, 2300, pending && !busy, false);
+
+  async function cancel() {
+    if (!review?.attempt || busy) return;
+    const request = ++sequence.current;
+    setBusy(true);
+    setError("");
+    try {
+      const result = await call<ReviewState>("/api/review/cancel", { id, position, attempt: review.attempt });
+      if (request === sequence.current) setReview(result);
+    } catch (failure) {
+      if (request === sequence.current) setError((failure as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function edit(field: keyof Draft, base: string, text: string) {
+    const next = { ...draft };
+    if (text === (field === "answer" ? "" : base)) delete next[field];
+    else next[field] = { base: field === "answer" ? base : draft[field]?.base ?? base, text };
+    setSaved(false);
+    updateDraft(next);
+  }
+
   async function submit(action: "save" | "analyze" | "answer" | "retryLocal", text: string, reflection?: string) {
+    if (!review || busy || pending) return;
+    const request = ++sequence.current;
     setBusy(true);
     setSaved(false);
     setError("");
     try {
-      setReview(await call<ReviewState>("/api/review", { id, position, action, text, reflection }));
-      if (action === "answer") setAnswer("");
-      if (action === "analyze" || action === "retryLocal") setStatement(null);
-      if (action !== "answer") setReflection(null);
-      if (action === "save") setSaved(true);
+      const expected = {
+        reflection: review.reflection,
+        statement: action === "analyze" || action === "retryLocal" ? review.statement : undefined,
+        question: action === "answer" ? review.result?.question : undefined,
+        model: action === "analyze" || action === "answer" ? nextModel.name : undefined,
+      };
+      const response = await call<ReviewState>("/api/review", { id, position, action, text, reflection, expected });
+      if (request !== sequence.current) return;
+      setReview(response);
+      const next = { ...draft };
+      if (action === "answer") delete next.answer;
+      else delete next.reflection;
+      if (action === "analyze" || action === "retryLocal") delete next.statement;
+      updateDraft(next);
+      setSaved(action === "save");
     } catch (failure) {
       setError((failure as Error).message);
     } finally {
@@ -179,14 +252,41 @@ function ReviewContent({ id, position, contest, nextModel }: ReviewProps) {
     : <p className="muted" role="status">正在读取复盘记录…</p>;
   const previousDiagnosis = review.previousDiagnosis;
   const result = previousDiagnosis ?? review.result;
-  const reflection = reflectionDraft ?? review.reflection;
-  const statement = statementDraft ?? review.statement;
+  const reflection = draft.reflection?.text ?? review.reflection;
+  const statement = draft.statement?.text ?? review.statement;
+  const question = review.state === "question" ? review.result?.question : undefined;
+  const answer = draft.answer?.base === question ? draft.answer?.text ?? "" : "";
+  const changedNote = draft.reflection && draft.reflection.base !== review.reflection && reflection !== review.reflection;
+  const changedStatement = draft.statement && draft.statement.base !== review.statement && statement !== review.statement;
+  const changedQuestion = draft.answer && !pending && draft.answer.base !== question;
+  const conflict = changedNote || changedStatement;
   const canRetryLocally = review.model?.source === "deepseek" &&
     (review.state === "cancelled" || review.state === "cloud_unknown" || review.state === "failed");
   const retryLocal = canRetryLocally && nextModel.source === "local";
-  const progress = review.cloudStarted ? "已开始向云端发送" : states[review.state];
+  const progress = review.cloudStarted ? "已开始向云端发送" : reviewStates[review.state];
+  const canCancel = review.attempt && pending && !review.cloudStarted &&
+    (review.state === "queued" || review.model?.source === "deepseek");
   return <div className="review-content">
-    {error && <p className="notice" role="alert">{error}</p>}
+    {error && <p className="notice" role="alert">{error} <button type="button" disabled={busy}
+      className="button small" onClick={() => void read()}>刷新复盘</button></p>}
+    {Object.keys(draft).length > 0 && <div className="draft-bar">
+      <span role="status">{storageError ? "浏览器无法暂存草稿，请及时保存。" : "草稿已暂存于当前标签页"}</span>
+      <button className="button small subtle" disabled={busy} onClick={() => {
+        if (window.confirm("放弃本题未提交的草稿，恢复已保存内容？")) updateDraft({});
+      }}>放弃草稿</button>
+    </div>}
+    {conflict && <div className="notice" role="alert">
+      <strong>已保存的内容有更新，请核对后再保存。</strong>
+      {changedNote && <p className="review-text">最新想法　{review.reflection || "（空）"}</p>}
+      {changedStatement && <p className="review-text">最新题面　{review.statement || "（空）"}</p>}
+      <button className="button small" disabled={busy || pending} onClick={() => {
+        const next = { ...draft };
+        if (next.reflection) next.reflection = { ...next.reflection, base: review.reflection };
+        if (next.statement) next.statement = { ...next.statement, base: review.statement };
+        updateDraft(next);
+      }}>继续使用草稿</button>
+    </div>}
+    {changedQuestion && <p className="notice review-text">上次追问已变化，原回答草稿为「{draft.answer?.text}」。</p>}
     {(previousDiagnosis || review.state === "cloud_unknown") && review.result?.summary &&
       <p className="notice" role="status">{review.result.summary}</p>}
     <p className="muted">新复盘将使用的模型　{modelLabel(nextModel)}</p>
@@ -199,28 +299,28 @@ function ReviewContent({ id, position, contest, nextModel }: ReviewProps) {
     }}>
       <label>这道题的想法
         <textarea rows={3} value={reflection} maxLength={2000} disabled={busy || pending}
-          placeholder="你是怎么想的？哪一步卡住了？" onChange={(event) => {
-            setReflection(event.target.value);
-            setSaved(false);
-          }} />
+          placeholder="你是怎么想的？哪一步卡住了？"
+          onChange={event => edit("reflection", review.reflection, event.target.value)} />
       </label>
-      {review.perception?.truth.statement === null && <label>自动获取题面失败，可手动粘贴（可选）
+      {(review.perception?.truth.statement === null || draft.statement) && <label>补充题面（可选）
         <textarea rows={2} value={statement} maxLength={4000} disabled={busy || pending}
-          onChange={(event) => setStatement(event.target.value)}
+          onChange={event => edit("statement", review.statement, event.target.value)}
           placeholder="粘贴题目描述、输入、输出或样例" />
       </label>}
       <div className="action-inline">
-        <button className="button small primary" disabled={busy || pending}>
+        <button className="button small primary" disabled={busy || pending || conflict}>
           {pending ? progress : retryLocal ? "改用本地 Qwen 重试" : canRetryLocally ? "用 DeepSeek 重试" : "保存并分析"}</button>
-        {canRetryLocally && !retryLocal && <button type="button" className="button small" disabled={busy}
+        {canCancel && <button type="button" className="button small" disabled={busy}
+          onClick={() => void cancel()}>取消复盘</button>}
+        {canRetryLocally && !retryLocal && <button type="button" className="button small" disabled={busy || conflict}
           onClick={() => void submit("retryLocal", statement, reflection)}>改用本地 Qwen 重试</button>}
-        <button type="button" className="button small subtle" disabled={busy || pending || reflection === review.reflection}
+        <button type="button" className="button small subtle" disabled={busy || pending || changedNote || reflection === review.reflection}
           onClick={() => void submit("save", reflection)}>只保存想法</button>
         {saved && <span className="muted" role="status">已保存</span>}
       </div>
     </form>
     {!pending && result && <div className="review-decision" aria-live="polite">
-      <strong>{previousDiagnosis ? "上次诊断" : states[review.state]}</strong>
+      <strong>{previousDiagnosis ? "上次诊断" : reviewStates[review.state]}</strong>
       {review.stale && <p className="muted">此结果基于上一次分析时的想法。</p>}
       {result.summary && (previousDiagnosis || review.state !== "cloud_unknown") && <p>{result.summary}</p>}
       {result.practice && <p><strong>补练建议</strong>　{result.practice}</p>}
@@ -235,11 +335,12 @@ function ReviewContent({ id, position, contest, nextModel }: ReviewProps) {
           <code>{quote}</code>
         </li>)}</ul> : null}
     </div>}
-    {review.state === "question" && result?.question && <form className="review-form" onSubmit={(event) => {
+    {question && <form className="review-form" onSubmit={(event) => {
       event.preventDefault();
       void submit("answer", answer.trim());
-    }}><label>{result.question}<textarea rows={2} value={answer} maxLength={700} disabled={busy}
-      onChange={(event) => setAnswer(event.target.value)} /></label>
+    }}><label>{question}<textarea rows={2} value={answer} maxLength={700} disabled={busy}
+      onChange={event => edit("answer", question, event.target.value)} /></label>
+      {draft.reflection && <small className="muted">提交回答时使用已保存的想法。可先点「只保存想法」更新。</small>}
       <button className="button small" disabled={busy || !answer.trim()}>提交答案并重新分析</button>
     </form>}
     {review.answers?.length ? <details className="review-materials"><summary>已保存的追问与回答</summary>
@@ -269,23 +370,55 @@ function ReviewContent({ id, position, contest, nextModel }: ReviewProps) {
           </a>
           <span> · {entry.preview.rating} · {entry.preview.matchedSkill ? "同考点" : "同主题"}</span>
         </>}
-        {(entry.preview !== null || entry.variantStatus !== "unassigned") &&
-          <span> · {variantStatus[entry.variantStatus]}</span>}
+        {entry.variantStatus !== "unassigned" && <span> · {variantStatus[entry.variantStatus]}</span>}
         {entry.preview === null && <span> · 暂无符合条件的补练题</span>}
-        {entry.acceptedVariants > 0 && <span> · 同考点已通过 {entry.acceptedVariants} 道</span>}
-        {entry.lowerPriority && <span> · 补练优先级已降低</span>}
+        {entry.skillLabel && entry.schedule !== "inactive" && entry.schedule !== "superseded" &&
+          <span> · 本轮同考点已通过 {entry.roundAccepted} 道（目标 2 道）</span>}
+        {entry.acceptedVariants > entry.roundAccepted && <span> · 历史累计通过 {entry.acceptedVariants} 道</span>}
+        {(entry.schedule !== "ready" || entry.preview) && <span> · {scheduleLabels[entry.schedule]}</span>}
         {entry.preview?.commonMistake && <p className="muted">易错点　{entry.preview.commonMistake}</p>}
       </li>)}</ul>
     </details>}
   </div>;
 }
 
-export function Review(props: ReviewProps) {
-  const [open, setOpen] = useState(false);
-  return <details className="review" onToggle={(event) => { if (event.currentTarget.open) setOpen(true); }}>
-    <summary>做题复盘</summary>
-    {open && <ReviewContent {...props} />}
-  </details>;
+export type ReviewBack = { label: string; action: () => void };
+
+export function Review({ draftKey, back, ...props }: ReviewProps & { draftKey: string; back?: ReviewBack }) {
+  const locate = Boolean(back);
+  const panel = useRef<HTMLDetailsElement>(null);
+  const [draft, setDraft] = useState(() => readDraft(draftKey));
+  const [storageError, setStorageError] = useState(false);
+  const [loaded, setLoaded] = useState(locate);
+  const [expanded, setExpanded] = useState(locate);
+  useEffect(() => {
+    if (!locate || !panel.current) return;
+    panel.current.open = true;
+    panel.current.querySelector("summary")?.focus({ preventScroll: true });
+    panel.current.scrollIntoView({ block: "start" });
+  }, [locate]);
+
+  function updateDraft(next: Draft) {
+    setDraft(next);
+    try {
+      if (Object.keys(next).length) sessionStorage.setItem(draftKey, JSON.stringify(next));
+      else sessionStorage.removeItem(draftKey);
+      setStorageError(false);
+    } catch {
+      setStorageError(true);
+    }
+  }
+
+  return <div className="review-wrapper">
+    {back && <button className="review-back" onClick={back.action}>{back.label}</button>}
+    <details className="review" ref={panel} onToggle={event => {
+      setExpanded(event.currentTarget.open);
+      if (event.currentTarget.open) setLoaded(true);
+    }}>
+      <summary>做题复盘{Object.keys(draft).length > 0 && <span className="pill">有草稿</span>}</summary>
+      {loaded && <ReviewContent {...props} expanded={expanded} draft={draft} updateDraft={updateDraft} storageError={storageError}/>}
+    </details>
+  </div>;
 }
 
 export function SourceAuthorization({ configured, onAuthorize }: {
@@ -346,7 +479,7 @@ export function ModelSettings({ model, busy, onBind, onUnbind }: {
     <p role="status">提示、题解和复盘将使用　{modelLabel(model)}</p>
     <details className="review-materials">
       <summary>{cloud ? "管理 DeepSeek API Key" : "绑定 DeepSeek API Key"}</summary>
-      <p>绑定后，提示、题解和复盘都会消耗 DeepSeek API 额度。题卡提示和题解只发送题面材料。复盘还会发送笔记、追问答案、首次提交的完整源码和后续提交到首次 AC 的改动。解绑会取消尚未发送的云端任务，更新 Key 会取消尚未发送的提示和题解。</p>
+      <p>绑定后，提示、题解和复盘都会消耗 DeepSeek API 额度。题卡提示和题解只发送题面材料。复盘还会发送笔记、追问答案、首次提交的完整源码和后续提交到首次 AC 的改动。解绑或更新 Key 会取消所有尚未发送的云端任务。</p>
       <form className="review-form" onSubmit={(event) => void bind(event)} autoComplete="off">
         <label>DeepSeek API Key <input type="password" autoComplete="new-password" value={key}
           onChange={(event) => setKey(event.target.value)} maxLength={256} disabled={busy} required /></label>

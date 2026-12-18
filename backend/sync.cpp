@@ -83,7 +83,9 @@ JsonValue contestEntries(const JsonValue &result) {
 }  // namespace
 
 SyncRunner::SyncRunner(Database &db, trantor::EventLoop *loop, const std::string &origin)
-    : db_(db), api_(drogon::HttpClient::newHttpClient(origin, loop)) {}
+    : db_(db), api_(drogon::HttpClient::newHttpClient(origin, loop)),
+      contestApi_(drogon::HttpClient::newHttpClient(origin, loop)),
+      statementApi_(drogon::HttpClient::newHttpClient(origin, loop)) {}
 
 void SyncRunner::recover() {
     worker_.runTaskInQueue([this] {
@@ -164,7 +166,7 @@ JsonValue SyncRunner::contests(bool refresh) {
 void SyncRunner::refreshContests() {
     using namespace std::chrono;
     try {
-        auto entries = contestEntries(get("contest.list?gym=false"));
+        auto entries = contestEntries(get(contestApi_, "contest.list?gym=false"));
         const std::lock_guard<std::mutex> lock(mutex_);
         contestEntries_ = std::move(entries);
         contestUpdatedAt_ = duration_cast<seconds>(system_clock::now().time_since_epoch()).count();
@@ -180,17 +182,21 @@ void SyncRunner::refreshContests() {
 }
 
 std::pair<drogon::ReqResult, drogon::HttpResponsePtr> SyncRunner::requestGet(
-    const std::string &path, const char *accept, double timeout, const SourceCredentials *credentials) {
+    const drogon::HttpClientPtr &client, const std::string &path, const char *accept, double timeout,
+    const SourceCredentials *credentials) {
     using namespace std::chrono;
     auto request = drogon::HttpRequest::newHttpRequest();
     request->addHeader("User-Agent", "Codeforces-Practice-Guide/0.1");
     request->addHeader("Accept", accept);
-    const std::lock_guard<std::mutex> lock(apiMutex_);
-    std::this_thread::sleep_until(lastRequest_ + seconds(2));
-    const std::string apiPrefix = "/api/";
-    request->setPath(credentials ? apiPrefix + signedSourceRequest(path.substr(apiPrefix.size()), *credentials) : path);
-    lastRequest_ = steady_clock::now();
-    return api_->sendRequest(request, timeout);
+    // Share one rate limit across connections without waiting for a slow response under the lock.
+    {
+        const std::lock_guard<std::mutex> lock(apiMutex_);
+        std::this_thread::sleep_until(lastRequest_ + seconds(2));
+        const std::string apiPrefix = "/api/";
+        request->setPath(credentials ? apiPrefix + signedSourceRequest(path.substr(apiPrefix.size()), *credentials) : path);
+        lastRequest_ = steady_clock::now();
+    }
+    return client->sendRequest(request, timeout);
 }
 
 JsonValue SyncRunner::problemStatement(std::int64_t problem, std::int64_t contest, const std::string &index) {
@@ -200,7 +206,7 @@ JsonValue SyncRunner::problemStatement(std::int64_t problem, std::int64_t contes
         "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789") != std::string::npos) return {};
 
     const auto path = "/problemset/problem/" + std::to_string(contest) + "/" + index + "?locale=en";
-    const auto [result, response] = requestGet(path, "text/html", 8);
+    const auto [result, response] = requestGet(statementApi_, path, "text/html", 8);
     if (result != drogon::ReqResult::Ok || !response || response->statusCode() != drogon::k200OK ||
         response->body().size() > 2 * 1024 * 1024) return {};
     auto statement = parseProblemStatement(response->body());
@@ -214,14 +220,15 @@ JsonValue SyncRunner::problemStatement(std::int64_t problem, std::int64_t contes
     return statement;
 }
 
-JsonValue SyncRunner::get(const std::string &path, const SourceCredentials *credentials) {
+JsonValue SyncRunner::get(const drogon::HttpClientPtr &client, const std::string &path,
+                          const SourceCredentials *credentials) {
     using namespace std::chrono;
     std::string error;
     for (int attempt = 0; attempt < 3; ++attempt) {
         if (attempt > 0) {
             std::this_thread::sleep_for(seconds(1 << attempt));
         }
-        const auto [result, response] = requestGet("/api/" + path, "application/json", 18, credentials);
+        const auto [result, response] = requestGet(client, "/api/" + path, "application/json", 18, credentials);
         if (result != drogon::ReqResult::Ok || !response) {
             error = "Codeforces 请求未完成（连接错误 " + std::to_string(static_cast<int>(result)) + "）";
             continue;
@@ -273,7 +280,7 @@ void SyncRunner::run(const std::string &requested, bool full) {
         throw ApiError(409, "请先绑定 Codeforces handle");
     }
     if (existing.empty()) {
-        const auto info = get("user.info?handles=" + handle);
+        const auto info = get(api_, "user.info?handles=" + handle);
         handle = info[0]["handle"].asString();
         transact(db_, [&](Database &tx) {
             tx.execSqlSync(R"(
@@ -286,7 +293,7 @@ void SyncRunner::run(const std::string &requested, bool full) {
         });
     } else if (full) {
         scope("profile", [&] {
-            const auto info = get("user.info?handles=" + handle);
+            const auto info = get(api_, "user.info?handles=" + handle);
             db_.execSqlSync(R"(
                 UPDATE profiles p SET handle=x.handle,rating=x.rating,max_rating=x."maxRating"
                 FROM jsonb_to_record($1::jsonb) x(handle text,rating integer,"maxRating" integer)
@@ -303,7 +310,7 @@ void SyncRunner::run(const std::string &requested, bool full) {
 
     if (full) {
         scope("rating", [&] {
-            const auto history = get("user.rating?handle=" + handle);
+            const auto history = get(api_, "user.rating?handle=" + handle);
             db_.execSqlSync(R"(
                 INSERT INTO rating_changes(profile_id,contest_id,contest_name,rank,old_rating,new_rating,updated_at)
                 SELECT 1,x."contestId",x."contestName",x.rank,x."oldRating",x."newRating",
@@ -322,7 +329,7 @@ void SyncRunner::run(const std::string &requested, bool full) {
           AND last_success_at>CURRENT_TIMESTAMP-INTERVAL '24 hours'
     )").empty()) {
         scope("catalog", [&] {
-            const auto catalog = get("problemset.problems")["problems"];
+            const auto catalog = get(api_, "problemset.problems")["problems"];
             if (!catalog.isArray() || catalog.empty()) {
                 throw std::runtime_error("Codeforces 题库返回空数据");
             }
@@ -441,7 +448,7 @@ void SyncRunner::submissions(const std::string &handle, const SourceCredentials 
         SELECT checkpoint FROM sync_states WHERE profile_id=1 AND scope=$1
     )", scopeName);
     const auto page = [&](int offset) {
-        auto entries = get("user.status?handle=" + handle + "&from=" + std::to_string(offset) +
+        auto entries = get(api_, "user.status?handle=" + handle + "&from=" + std::to_string(offset) +
             "&count=" + std::to_string(pageSize), credentials);
         if (!entries.isArray()) {
             throw std::runtime_error("Codeforces 提交记录格式有误");

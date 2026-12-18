@@ -159,6 +159,7 @@ JsonValue AnalysisRunner::assist(std::int64_t session, int position, const JsonV
     const auto key = body["key"].asString();
     JsonValue item;
     bool enqueue = false;
+    bool cloud = false;
     const auto id = transact(db_, [&](Database &tx) -> std::int64_t {
         tx.execSqlSync("SELECT id FROM profiles WHERE id=1 FOR UPDATE");
         item = queryJson(tx,R"(
@@ -179,9 +180,8 @@ JsonValue AnalysisRunner::assist(std::int64_t session, int position, const JsonV
                 throw ApiError(409,"该层级已有任务或请求编号已使用，请刷新进度");
             return old[0]["id"].as<std::int64_t>();
         }
-        if (tx.execSqlSync("SELECT count(*) FROM practice_assist_runs WHERE state IN ('queued','running')")[0][0].as<int>()>=3 ||
-            worker_.getTaskCount()>=6) throw ApiError(429,"模型队列繁忙，请稍后重试");
-        const bool cloud = selectCloudModel(tx);
+        checkQueueCapacity(tx, true);
+        cloud = selectCloudModel(tx);
         const auto model = cloud ? deepSeekReviewModel : localReviewModel;
         if (body.isMember("expectedModel") && body["expectedModel"]!=model)
             throw ApiError(409,"模型设置已变更，请核对按钮上的模型后重试");
@@ -199,7 +199,7 @@ JsonValue AnalysisRunner::assist(std::int64_t session, int position, const JsonV
         )",session,position,level,level ? "hint":"solver",key,model,version,
             manual ? "manual":"official",encodeJson(params))[0][0].as<std::int64_t>();
     });
-    if (enqueue) worker_.runTaskInQueue([this,id,item,body,params] { runAssist(id,item,body,params); });
+    if (enqueue) workerFor(cloud).runTaskInQueue([this,id,item,body,params] { runAssist(id,item,body,params); });
     JsonValue response;
     response["id"] = std::to_string(id);
     return response;

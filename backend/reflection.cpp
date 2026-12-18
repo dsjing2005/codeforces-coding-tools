@@ -30,6 +30,12 @@ const Alias aliases[] = {
     {"strings", "strings"}, {"字符串", "strings"},
     {"number theory", "number theory"}, {"数论", "number theory"},
     {"combinatorics", "combinatorics"}, {"组合数学", "combinatorics"}, {"组合计数", "combinatorics"},
+    {"constructive algorithms", "constructive algorithms"}, {"构造", "constructive algorithms"},
+    {"bitmasks", "bitmasks"}, {"位运算", "bitmasks"}, {"异或", "bitmasks"}, {"位掩码", "bitmasks"},
+    {"trees", "trees"}, {"树上", "trees"}, {"树形", "trees"}, {"树的直径", "trees"}, {"最近公共祖先", "trees"},
+    {"geometry", "geometry"}, {"几何", "geometry"},
+    {"games", "games"}, {"博弈", "games"},
+    {"divide and conquer", "divide and conquer"}, {"分治", "divide and conquer"},
 };
 
 bool asciiWord(char c) {

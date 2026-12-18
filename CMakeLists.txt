@@ -9,6 +9,7 @@ find_package(OpenSSL REQUIRED)
 
 add_executable(cf_guide
     backend/main.cpp
+    backend/dashboard.cpp
     backend/analysis.cpp
     backend/assist.cpp
     backend/review_model.cpp

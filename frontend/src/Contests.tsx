@@ -40,14 +40,34 @@ function durationText(seconds: number) {
   return remainder ? `${hours} 小时 ${remainder} 分钟` : `${hours} 小时`;
 }
 
-function ContestRow({ contest }: { contest: Contest }) {
+function countdown(contest: Contest, now: number) {
+  if (contest.startsAt === null) return null;
+  if (contest.phase === "BEFORE") {
+    const untilStart = contest.startsAt - now;
+    if (untilStart <= 0) return "已到开赛时间，等待赛程更新";
+    if (untilStart < 60) return "即将开赛";
+    const days = Math.floor(untilStart / 86400);
+    return days ? `距开赛 ${days} 天 ${Math.floor(untilStart % 86400 / 3600)} 小时`
+      : "距开赛 " + durationText(untilStart);
+  }
+  if (contest.phase !== "CODING" || contest.duration === null) return null;
+  const remaining = contest.startsAt + contest.duration - now;
+  if (remaining <= 0) return "已到结束时间，等待赛程更新";
+  return remaining < 60 ? "剩余不足 1 分钟" : "剩余 " + durationText(remaining);
+}
+
+function ContestRow({ contest, now }: { contest: Contest; now: number }) {
+  const remaining = countdown(contest, now);
   const page = contest.phase === "BEFORE" ? "contests" : "contest";
   const url = `https://codeforces.com/${page}/${contest.id}`;
   const register = `https://codeforces.com/contestRegistration/${contest.id}`;
   const canOpenRegistration = contest.phase === "BEFORE" || contest.phase === "CODING";
   return <li className="contest-row">
     <div className="contest-details">
-      <div className="contest-phase"><span className={`pill contest-${group(contest.phase)}`}>{phases[contest.phase]}</span></div>
+      <div className="contest-phase">
+        <span className={`pill contest-${group(contest.phase)}`}>{phases[contest.phase]}</span>
+        {remaining && <span>{remaining}</span>}
+      </div>
       <h2><a href={url} target="_blank" rel="noreferrer">{contest.name}</a></h2>
       <div className="contest-meta">
         {contest.startsAt === null ? <span>开赛时间待定</span> :
@@ -66,6 +86,7 @@ function ContestRow({ contest }: { contest: Contest }) {
 
 export function Contests() {
   const [tab, setTab] = useState<Tab>("upcoming");
+  const [query, setQuery] = useState("");
   const [schedule, setSchedule] = useState<Schedule | null>(null);
   const [error, setError] = useState("");
   const [requesting, setRequesting] = useState(false);
@@ -90,7 +111,10 @@ export function Contests() {
   usePolling(read, 3000, !requesting);
   useEffect(() => () => { ++revision.current; }, []);
 
-  const entries = schedule?.entries.filter((entry) => group(entry.phase) === tab) ?? [];
+  const now = Math.floor(Date.now() / 1000);
+  const search = query.trim().toLowerCase();
+  const entries = schedule?.entries.filter(entry => group(entry.phase) === tab &&
+    `${entry.id} ${entry.name}`.toLowerCase().includes(search)) ?? [];
   const refreshing = requesting || schedule?.refreshing;
   const warning = error || schedule?.error;
   return <section className="panel contest-list" aria-label="Codeforces 比赛列表">
@@ -104,12 +128,16 @@ export function Contests() {
     </div>
     <div className="tabs contest-tabs" aria-label="比赛状态">
       {tabs.map(({ id, label }) => <button key={id} onClick={() => setTab(id)} aria-pressed={id === tab}>{label}</button>)}
+      <input type="search" aria-label="搜索赛程" placeholder="比赛名称或编号" value={query}
+        onChange={event => setQuery(event.target.value)}/>
     </div>
     {warning && <p className="notice contest-error" role="status">{warning}{schedule?.updatedAt ? "，当前显示上次更新的赛程。" : ""}</p>}
     {entries.length > 0 ? <ul className="contest-rows">
-      {entries.map((contest) => <ContestRow key={contest.id} contest={contest} />)}
+      {entries.map((contest) => <ContestRow key={contest.id} contest={contest} now={now} />)}
     </ul> : (!schedule || (!schedule.updatedAt && refreshing)) && !warning ?
       <p className="muted contest-empty" role="status">正在读取 Codeforces 赛程…</p> :
-      schedule?.updatedAt ? <p className="muted contest-empty">{tabs.find((entry) => entry.id === tab)?.empty}</p> : null}
+      schedule?.updatedAt ? <p className="muted contest-empty">
+        {search ? "当前分类中没有匹配的比赛。" : tabs.find((entry) => entry.id === tab)?.empty}
+      </p> : null}
   </section>;
 }
