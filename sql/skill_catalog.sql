@@ -1,5 +1,9 @@
 -- Loaded from schema.sql inside the schema transaction.
 INSERT INTO practice_skills (skill_key, topic, label, criterion) VALUES
+    ('graphs_coloring', 'graphs', '二分图染色与冲突检测', '将相邻节点的约束转成两种颜色，检查奇环，按连通块处理两侧的选择。'),
+    ('data_structures_stack', 'data structures', '栈匹配与抵消', '用栈保存尚未配对的符号或下标，处理嵌套顺序、相邻消去和失配边界。'),
+    ('data_structures_segment_merge', 'data structures', '线段树区间合并', '设计区间节点的信息和合并方向，在单点修改、静态查询或层次运算中保持区间含义。'),
+    ('dp_probability', 'dp', '概率状态与期望转移', '明确随机状态的条件概率、终止事件及转移方向，避免把无效事件重复计入分母。'),
     ('constructive_permutation', 'constructive algorithms', '排列与重排构造', '需要把给定元素重新排列，同时控制相邻关系、位置限制或前缀性质。'),
     ('constructive_pattern', 'constructive algorithms', '周期与分块构造', '通过重复小块、循环移位或安排分隔符，同时满足局部约束和全局计数。'),
     ('constructive_invariant', 'constructive algorithms', '保持约束的构造', '先找出可行性条件，再构造满足总量、奇偶性、顺序或操作不变量的答案。'),

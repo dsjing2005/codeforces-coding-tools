@@ -4,14 +4,14 @@ import { topicLabels } from "./useDashboard";
 
 const states = {
   assigned: "暂无有效提交", attempted: "已尝试", blocked: "多次未通过",
-  skipped: "已跳过", accepted: "组内通过", late: "结束后通过",
+  skipped: "已跳过", accepted: "组内通过", late: "结束后通过", judging: "等待判题",
 };
 const filters = { all: "全部", pending: "待完成", accepted: states.accepted, late: states.late };
 const pageSize = 5;
 type Target = { id: string; position: number };
 export type FollowUp = Target & {
   contest: number; index: string; title: string; difficulty: number;
-  topic: string | null; skill: string | null; reinforcement: boolean;
+  topic: string | null; skill: string | null; reinforcement: boolean; retry: boolean;
   attempts: number; day: string; solvedDay: string | null;
   state: keyof typeof states; origin: Target | null;
 };
@@ -58,7 +58,7 @@ export function FollowUps({ items, restore, onOpenFollowUp }: FollowUpNavigation
           <a href={problemUrl(item.contest, item.index)} target="_blank" rel="noreferrer">
             <strong>{item.contest}{item.index}</strong> {item.title}
           </a>
-          <small>{item.day} 布置 · {item.difficulty} · {item.reinforcement ? "近期巩固" : "复盘补练"}{focus && " · " + focus}</small>
+          <small>{item.day} 布置 · {item.difficulty} · {item.retry ? "换题巩固" : item.reinforcement ? "近期巩固" : "复盘补练"}{focus && " · " + focus}</small>
         </div>
         <div className="follow-up-result">
           <span className={"pill " + (item.solvedDay ? "ac" : item.state === "blocked" ? "needs-work" : "")}>
@@ -67,7 +67,7 @@ export function FollowUps({ items, restore, onOpenFollowUp }: FollowUpNavigation
           <small>有效提交 {item.attempts} 次{item.solvedDay && " · " + item.solvedDay + " 通过"}</small>
         </div>
         <div className="action-inline">
-          {origin && <button className="button small" onClick={() => open(origin)}>原题复盘</button>}
+          {origin && <button className="button small" onClick={() => open(origin)}>{item.retry ? "上次补练" : "原题复盘"}</button>}
           <button className="button small" onClick={() => open(item)}>本题复盘</button>
         </div>
       </li>;

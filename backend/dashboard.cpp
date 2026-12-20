@@ -60,23 +60,31 @@ JsonValue records(Database &db, const std::string &type, int limit, int offset =
             WITH reviews AS (
                 SELECT i.session_id,i.position,p.contest_id,p.problem_index,p.title,i.reflection,
                        coalesce(r.state,'notes') AS state,
+                       CASE WHEN r.state NOT IN ('queued','running') AND latest.reflection=i.reflection
+                                 AND (latest.focus_state<>'pending' OR latest.decision->>'status'='diagnosis')
+                            THEN latest.focus_state END AS focus_state,
                        greatest(i.reflection_updated_at,r.updated_at,s.recommended_at) AS updated,
                        CASE WHEN r.state='question' THEN r.result->>'question'
                             WHEN r.state NOT IN ('queued','running') THEN r.result->>'summary' END AS summary
                 FROM practice_items i JOIN practice_sessions s ON s.id=i.session_id
                 JOIN problems p ON p.id=i.problem_id
                 LEFT JOIN practice_reviews r ON r.session_id=i.session_id AND r.position=i.position
+                LEFT JOIN LATERAL (
+                    SELECT reflection,focus_state,decision FROM practice_review_runs x
+                    WHERE x.session_id=i.session_id AND x.position=i.position ORDER BY id DESC LIMIT 1
+                ) latest ON true
                 WHERE s.profile_id=1 AND (i.reflection ~ '[^[:space:]]' OR r.state IS NOT NULL)
             )
             SELECT coalesce(jsonb_agg(jsonb_build_object(
                 'id',session_id::text,'position',position,'code',concat(contest_id,problem_index),
-                'title',title,'state',state,'at',extract(epoch FROM updated),
+                'title',title,'state',state,'focusState',focus_state,'at',extract(epoch FROM updated),
                 'note',left(reflection,160),'summary',left(summary,160))
                 ORDER BY updated DESC,session_id DESC,position),'[]'::jsonb)
             FROM (
                 SELECT * FROM reviews
                 WHERE ($3::text='' OR strpos(lower(concat(contest_id,problem_index,' ',title,' ',reflection,' ',summary)),lower($3))>0)
-                  AND ($4::text='' OR state=$4 OR ($4='pending' AND state IN ('queued','running'))
+                  AND ($4::text='' OR state=$4 OR ($4='confirm' AND focus_state='pending')
+                       OR ($4='pending' AND state IN ('queued','running'))
                        OR ($4='unfinished' AND state IN ('failed','cancelled','cloud_unknown','insufficient')))
                 ORDER BY updated DESC,session_id DESC,position LIMIT $1::int OFFSET $2::int
             ) recent
@@ -107,11 +115,45 @@ JsonValue records(Database &db, const std::string &type, int limit, int offset =
     )", limit, offset, query, day, status);
 }
 
+JsonValue backlogPage(Database &db, int limit, int offset, const std::string &query,
+                      const std::string &topic, const std::string &sort) {
+    if (topic.size() > 100 || topic.find('\0') != std::string::npos ||
+        (!sort.empty() && sort != "recent" && sort != "attempts" && sort != "difficulty")) {
+        throw ApiError(400, "无效的待补题筛选条件");
+    }
+    // Check for an AC across the entire history before filtering by catalog metadata.
+    auto result = queryJson(db, R"(
+        WITH unsolved AS (
+            SELECT contest,idx,max(problem_id) AS pid,count(*) AS attempts,max(submitted_at) AS last_attempt,
+                   (array_agg(verdict ORDER BY submitted_at DESC,cf_submission_id DESC))[1] AS verdict
+            FROM learning_attempts GROUP BY contest,idx HAVING NOT bool_or(ac)
+        ), matched AS (
+            SELECT u.*,p.title,p.rating,p.tags
+            FROM unsolved u LEFT JOIN problems p ON p.id=u.pid
+            WHERE ($3::text='' OR strpos(lower(concat(contest,idx,' ',p.title)),lower($3))>0)
+              AND ($4::text='' OR $4=ANY(p.tags))
+        )
+        SELECT jsonb_build_object('type','backlog','total',count(*),'entries',ARRAY(
+            SELECT jsonb_build_object('contest',contest,'index',idx,'title',title,'difficulty',rating,
+                   'tags',coalesce(tags,'{}'),'attempts',attempts,'at',extract(epoch FROM last_attempt),
+                   'verdict',verdict)
+            FROM matched
+            ORDER BY CASE WHEN $5::text='attempts' THEN attempts END DESC,
+                     CASE WHEN $5='difficulty' THEN rating END ASC NULLS LAST,
+                     last_attempt DESC,contest,idx
+            LIMIT $1::int OFFSET $2::int
+        )) FROM matched
+    )", limit, offset, query, topic, sort);
+    result["more"] = result["total"].asInt64() > offset + limit;
+    return result;
+}
+
 }  // namespace
 
 JsonValue recordPage(Database &db, const std::string &type, int page, const std::string &query,
-                     const std::string &day, const std::string &status) {
-    static const std::set<std::string> reviewFilters = {"notes","diagnosis","question","pending","unfinished"};
+                     const std::string &day, const std::string &status,
+                     const std::string &topic, const std::string &sort) {
+    static const std::set<std::string> reviewFilters = {"notes","diagnosis","question","confirm","pending","unfinished"};
     static const std::set<std::string> submissionFilters = {"ac","failed","pending","skipped"};
     const auto &filters = type == "reviews" ? reviewFilters : submissionFilters;
     if (query.size() > 400 || query.find('\0') != std::string::npos ||
@@ -120,6 +162,7 @@ JsonValue recordPage(Database &db, const std::string &type, int page, const std:
         throw ApiError(400, "无效的筛选条件");
     }
     constexpr int pageSize = 20;
+    if (type == "backlog") return backlogPage(db, pageSize, (page - 1) * pageSize, query, topic, sort);
     auto entries = records(db, type, pageSize + 1, (page - 1) * pageSize, query, day, status);
     JsonValue result;
     result["type"] = type;

@@ -1,5 +1,8 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
-import { call, usePolling } from "./api";
+import { call, problemUrl, usePolling } from "./api";
+import { PracticeFeedback, type Feedback } from "./PracticeFeedback";
+import { choiceLabels, ReviewFocus, targetLabel, type Focus, type Target } from "./ReviewFocus";
+import { topicLabels } from "./useDashboard";
 
 type Evidence = { submissionId?: string; quote: string; side?: "-" | "+"; line?: number; source?: "reflection" | "answer" };
 type Decision = {
@@ -7,6 +10,10 @@ type Decision = {
   skillLabel?: string; skillReason?: string; skills?: string[]; evidence?: Evidence[];
 };
 type Material = {
+  practiceContext?: {
+    assignment?: Target & { outcome: Related["variantStatus"]; rating: number; attempts: number; origin?: string };
+    previousChoice?: Target;
+  };
   truth: { tags: string[]; statement?: {
     url: string; description: string; input: string; output: string; truncated: boolean;
     examples: { input: string; output: string }[];
@@ -21,16 +28,20 @@ type Material = {
   missing: string[];
 };
 type Related = {
+  runId: number;
+  choiceSource: Target["source"];
+  origin: boolean;
   topic: string; issueKey: string; problem: string; contest: number; index: string;
   session: string; position: number;
-  variantStatus: "unassigned" | "assigned" | "attempted" | "accepted" | "skipped" | "blocked";
+  variantStatus: "unassigned" | "assigned" | "attempted" | "accepted" | "skipped" | "blocked" | "judging";
+  reviewAfter?: number | null;
   acceptedVariants: number; roundAccepted: number; schedule: keyof typeof scheduleLabels;
   variantContest: number | null; variantIndex: string | null;
   variantTitle: string | null;
   skillLabel: string | null; variantSkillLabel: string | null;
   model?: ModelSelection | null;
   preview?: { contest: number; index: string; title: string; rating: number; matchedSkill: boolean;
-    commonMistake?: string | null;
+    commonMistake?: string | null; next: boolean; feedback?: Feedback;
   } | null;
 };
 type ReviewState = {
@@ -45,7 +56,9 @@ type ReviewState = {
   previousDiagnosis?: Decision | null;
   perception?: Material | null;
   answers?: { question: string; answer: string }[];
+  answerStart?: number;
   history: Related[];
+  focus?: Focus | null;
 };
 
 export const reviewStates: Record<ReviewState["state"], string> = {
@@ -59,10 +72,12 @@ const issueNames: Record<string, string> = {
 };
 const variantStatus: Record<Related["variantStatus"], string> = {
   unassigned: "待安排补练", assigned: "已安排补练", attempted: "补练已提交", accepted: "补练已 AC",
-  skipped: "补练已跳过", blocked: "补练多次未通过",
+  skipped: "补练已跳过", blocked: "补练多次未通过", judging: "补练等待判题",
 };
 const scheduleLabels = {
   ready: "可安排补练", pending: "先完成已布置的补练", complete: "本轮已完成，暂停追加",
+  spacing: "等待间隔复习",
+  reassess: "连续两道补练受阻，暂停追加",
   topic_done: "已通过同主题题目", expired: "已超过 14 天补练期",
   inactive: "历史诊断", superseded: "按同考点的较新诊断安排",
 };
@@ -100,12 +115,17 @@ function AcceptedSource({ id, position, submissionId }: ReviewLocation & { submi
 
 function Materials({ perception, id, position }: ReviewLocation & { perception: Material }) {
   const { truth, userReport, missing } = perception;
+  const { assignment, previousChoice } = perception.practiceContext ?? {};
   const { statement, submissions } = truth;
   const snapshot = submissions.sourceSnapshot;
   const acceptedId = snapshot?.verdict === "OK" ? snapshot.submissionId :
     submissions.timeline.find((entry) => entry.verdict === "OK" && entry.hasSource)?.id;
   return <details className="review-materials">
     <summary>分析材料</summary>
+    {assignment && <p><strong>本次分析时的补练目标</strong>　{targetLabel(assignment)} · {choiceLabels[assignment.source]}
+      {assignment.origin && ` · 原题 ${assignment.origin}`} · {assignment.rating} 分 · {variantStatus[assignment.outcome]}
+      {assignment.attempts > 0 && ` · 有效提交 ${assignment.attempts} 次`}</p>}
+    {previousChoice && <p><strong>这份想法上次确认的方向</strong>　{targetLabel(previousChoice)} · {choiceLabels[previousChoice.source]}</p>}
     <p><strong>提交事实</strong>　{submissions.total} 次提交，{submissions.withSource} 份原始源码，
       {submissions.adjacentDiffs.length} 段相邻改动</p>
     {truth.tags.length > 0 && <p>题目标签　{truth.tags.join("、")}</p>}
@@ -195,6 +215,13 @@ function ReviewContent({ id, position, contest, nextModel, draft, updateDraft, s
   useEffect(() => () => { ++sequence.current; lastRead.current = null; }, [read]);
   const poll = useCallback(() => read(review?.attempt), [read, review?.attempt]);
   usePolling(poll, 2300, pending && !busy, false);
+  useEffect(() => {
+    if (!expanded || pending || busy) return;
+    const next = Math.min(...(review?.history ?? []).map(entry => entry.reviewAfter ?? Infinity));
+    if (!Number.isFinite(next)) return;
+    const timer = window.setTimeout(() => void read(), Math.max(1000, next * 1000 - Date.now() + 1000));
+    return () => window.clearTimeout(timer);
+  }, [expanded, pending, busy, review, read]);
 
   async function cancel() {
     if (!review?.attempt || busy) return;
@@ -208,6 +235,23 @@ function ReviewContent({ id, position, contest, nextModel, draft, updateDraft, s
       if (request === sequence.current) setError((failure as Error).message);
     } finally {
       setBusy(false);
+    }
+  }
+
+  async function chooseFocus(topic: string, skill: string, dismiss: boolean) {
+    if (!review?.focus || busy || pending) return;
+    const { run, revision } = review.focus;
+    const request = ++sequence.current;
+    setBusy(true);
+    setError("");
+    try {
+      const response = await call<ReviewState>("/api/review/focus",
+        { id, position, run, revision, dismiss, topic, skill });
+      if (request === sequence.current) setReview(response);
+    } catch (failure) {
+      if (request === sequence.current) setError((failure as Error).message);
+    } finally {
+      if (request === sequence.current) setBusy(false);
     }
   }
 
@@ -254,12 +298,16 @@ function ReviewContent({ id, position, contest, nextModel, draft, updateDraft, s
   const result = previousDiagnosis ?? review.result;
   const reflection = draft.reflection?.text ?? review.reflection;
   const statement = draft.statement?.text ?? review.statement;
-  const question = review.state === "question" ? review.result?.question : undefined;
+  const question = review.state === "question" && !review.stale ? review.result?.question : undefined;
   const answer = draft.answer?.base === question ? draft.answer?.text ?? "" : "";
   const changedNote = draft.reflection && draft.reflection.base !== review.reflection && reflection !== review.reflection;
   const changedStatement = draft.statement && draft.statement.base !== review.statement && statement !== review.statement;
   const changedQuestion = draft.answer && !pending && draft.answer.base !== question;
-  const conflict = changedNote || changedStatement;
+  const conflict = Boolean(changedNote || changedStatement);
+  const edited = reflection !== review.reflection || statement !== review.statement;
+  const chosen = review.focus?.state === "confirmed"
+    ? review.history.find(item => String(item.runId) === review.focus?.run) : undefined;
+  const context = review.perception?.practiceContext;
   const canRetryLocally = review.model?.source === "deepseek" &&
     (review.state === "cancelled" || review.state === "cloud_unknown" || review.state === "failed");
   const retryLocal = canRetryLocally && nextModel.source === "local";
@@ -299,7 +347,7 @@ function ReviewContent({ id, position, contest, nextModel, draft, updateDraft, s
     }}>
       <label>这道题的想法
         <textarea rows={3} value={reflection} maxLength={2000} disabled={busy || pending}
-          placeholder="你是怎么想的？哪一步卡住了？"
+          placeholder="哪些步骤已经会了？具体卡在哪一步？例如：我能写出二分判定，但不知道什么时候保留 mid。"
           onChange={event => edit("reflection", review.reflection, event.target.value)} />
       </label>
       {(review.perception?.truth.statement === null || draft.statement) && <label>补充题面（可选）
@@ -325,8 +373,8 @@ function ReviewContent({ id, position, contest, nextModel, draft, updateDraft, s
       {result.summary && (previousDiagnosis || review.state !== "cloud_unknown") && <p>{result.summary}</p>}
       {result.practice && <p><strong>补练建议</strong>　{result.practice}</p>}
       {result.skills?.length ? <p>解题技巧　{result.skills.join("、")}</p> : null}
-      {result.skillLabel ? <p>建议补练考点　{result.skillLabel}</p> : result.topic && <p>建议补练主题　{result.topic}</p>}
-      {result.skillReason && <p>模型判定依据　{result.skillReason}</p>}
+      {result.skillLabel ? <p>模型建议考点　{result.skillLabel}</p> : result.topic && <p>模型建议主题　{topicLabels[result.topic] ?? result.topic}</p>}
+      {result.skillReason && <p>模型推测　{result.skillReason}</p>}
       {result.evidence?.length ? <ul>{result.evidence.map(({ submissionId, quote, side, line, source }, index) =>
         <li key={index}>{submissionId ? <a href={`https://codeforces.com/contest/${contest}/submission/${submissionId}`}
           target="_blank" rel="noreferrer">提交 #{submissionId}</a> : <span>{source === "answer" ? "追问回答" : "用户自述"}</span>}
@@ -335,27 +383,46 @@ function ReviewContent({ id, position, contest, nextModel, draft, updateDraft, s
           <code>{quote}</code>
         </li>)}</ul> : null}
     </div>}
+    {review.focus && !pending && <>
+      <ReviewFocus key={review.focus.run + "/" + review.focus.revision} focus={review.focus}
+        previous={context?.previousChoice} assignment={context?.assignment}
+        disabled={busy || edited || conflict} onChoose={chooseFocus} />
+      {edited && <p className="muted">复盘内容有改动，请先重新分析或放弃草稿，再确认薄弱点。</p>}
+      {chosen?.preview && <p className="focus-preview" role="status">
+        {chosen.preview.next ? "预计下组优先安排" : "候选变式"}　<a
+          href={problemUrl(chosen.preview.contest, chosen.preview.index)} target="_blank" rel="noreferrer">
+          {chosen.preview.contest}{chosen.preview.index} {chosen.preview.title}</a> · {chosen.preview.rating} 分
+        {chosen.preview.matchedSkill ? " · 同考点" : " · 同主题"}
+      </p>}
+      {chosen?.preview?.feedback && <PracticeFeedback feedback={chosen.preview.feedback} rating={chosen.preview.rating} />}
+      {chosen?.preview === null && <p className="muted" role="status">
+        暂无符合当前难度、去重和通过记录要求的变式。{!review.focus.assigned && "可以改选考点或只按主题练习。"}
+      </p>}
+      {chosen && chosen.schedule !== "ready" && <p className="muted">{scheduleLabels[chosen.schedule]}</p>}
+    </>}
     {question && <form className="review-form" onSubmit={(event) => {
       event.preventDefault();
       void submit("answer", answer.trim());
     }}><label>{question}<textarea rows={2} value={answer} maxLength={700} disabled={busy}
       onChange={event => edit("answer", question, event.target.value)} /></label>
-      {draft.reflection && <small className="muted">提交回答时使用已保存的想法。可先点「只保存想法」更新。</small>}
+      {draft.reflection && <small className="muted">提交回答时使用已保存的想法。如需改写想法，请点击「保存并分析」。</small>}
       <button className="button small" disabled={busy || !answer.trim()}>提交答案并重新分析</button>
     </form>}
     {review.answers?.length ? <details className="review-materials"><summary>已保存的追问与回答</summary>
       {review.answers.map((entry, index) => <div key={index}><strong>{entry.question}</strong>
+        {index < (review.answerStart ?? 0) && <small> · 旧想法下的回答，不参与新分析</small>}
         <p className="review-text">{entry.answer}</p></div>)}</details> : null}
     {review.perception && <Materials perception={review.perception} id={id} position={position} />}
     {review.history.length > 0 && <details className="review-materials"><summary>同类卡点与变式</summary>
       {review.history.some((entry) => entry.preview !== undefined) &&
         <p className="muted">开始新一组时，系统会从符合条件的候选中最多安排一道补练题。</p>}
       <ul>{review.history.map((entry, index) => <li key={index}>
-        <span>原题 </span>
+        <span>{entry.origin ? "本题补练来源 " : "原题 "}</span>
         <a href={`https://codeforces.com/problemset/problem/${entry.contest}/${encodeURIComponent(entry.index)}`}
           target="_blank" rel="noreferrer">{entry.problem}</a>
-        <span> · {entry.topic} · {entry.skillLabel ?? issueNames[entry.issueKey] ?? entry.issueKey}</span>
-        <span> · 诊断模型 {modelLabel(entry.model)}</span>
+        <span> · {topicLabels[entry.topic] ?? entry.topic} · {entry.skillLabel ?? issueNames[entry.issueKey] ?? entry.issueKey}</span>
+        <span> · {choiceLabels[entry.choiceSource]}
+          {entry.choiceSource !== "manual" && entry.model && ` · ${modelLabel(entry.model)}`}</span>
         {entry.variantContest && entry.variantIndex && <>
           <span> · 补练题 </span>
           <a href={`https://codeforces.com/problemset/problem/${entry.variantContest}/${encodeURIComponent(entry.variantIndex)}`} target="_blank" rel="noreferrer">
@@ -364,7 +431,7 @@ function ReviewContent({ id, position, contest, nextModel, draft, updateDraft, s
           <span> · {entry.variantSkillLabel ? "同考点" : "同主题"}</span>
         </>}
         {entry.preview && <>
-          <span> · 候选变式 </span>
+          <span> · {entry.preview.next ? "预计下组优先安排" : "候选变式"} </span>
           <a href={`https://codeforces.com/problemset/problem/${entry.preview.contest}/${encodeURIComponent(entry.preview.index)}`} target="_blank" rel="noreferrer">
             {entry.preview.contest}{entry.preview.index} {entry.preview.title}
           </a>
@@ -376,6 +443,13 @@ function ReviewContent({ id, position, contest, nextModel, draft, updateDraft, s
           <span> · 本轮同考点已通过 {entry.roundAccepted} 道（目标 2 道）</span>}
         {entry.acceptedVariants > entry.roundAccepted && <span> · 历史累计通过 {entry.acceptedVariants} 道</span>}
         {(entry.schedule !== "ready" || entry.preview) && <span> · {scheduleLabels[entry.schedule]}</span>}
+        {entry.schedule === "spacing" && entry.reviewAfter && <p className="muted">
+          在之后的新练习组中通过一道题，或等到北京时间 {submissionDate.format(entry.reviewAfter * 1000)}，再安排下一道变式。
+        </p>}
+        {entry.schedule === "reassess" && <p className="muted">
+          先回看最近两道补练的思路。补过其中一道并同步提交，或补充想法后重新诊断，系统会重新判断下一步。
+        </p>}
+        {entry.preview?.feedback && <PracticeFeedback feedback={entry.preview.feedback} rating={entry.preview.rating} />}
         {entry.preview?.commonMistake && <p className="muted">易错点　{entry.preview.commonMistake}</p>}
       </li>)}</ul>
     </details>}

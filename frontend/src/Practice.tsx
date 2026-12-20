@@ -1,10 +1,11 @@
 import { problemUrl, useSnapshot } from "./api";
 import { Assist } from "./Assist";
+import { PracticeFeedback } from "./PracticeFeedback";
 import { Review, type ModelSelection, type ReviewBack } from "./Review";
 import { elapsedAt, topicLabels as labels, type Dashboard, type Scope, type Session, type SyncState } from "./useDashboard";
 
-type Topic = { name: string; covered: boolean; available: "near" | "far" | "none" };
-type CoverageData = { start: string; end: string; topics: Topic[] };
+type Topic = { name: string; covered: boolean; available: "near" | "far" | "none"; distance?: number | null };
+type CoverageData = { start: string; end: string; target: number; topics: Topic[] };
 const scopes: Record<Scope, string> = { profile: "账户", rating: "比赛历史", catalog: "题库", submissions: "提交记录", sources: "提交源码" };
 const cnTime = new Intl.DateTimeFormat("zh-CN", {
   timeZone: "Asia/Shanghai", month: "2-digit", day: "2-digit",
@@ -35,12 +36,13 @@ export function Coverage({ bound, revision }: { bound: boolean; revision: string
       {topics.map((topic) => <span key={topic.name} className={topic.covered ? "filled" : ""} />)}
     </div>
     <p className="muted coverage-date">{data ? `${data.start} 至 ${data.end} · 北京时间` : "绑定账号后开始计算周期"}</p>
+    {data && <p className="muted coverage-date">下组预计难度 {data.target} · 优先补齐相差 200 分以内的主题</p>}
     <ul className="topics">
       {topics.map((topic) => <li key={topic.name} className={topic.covered ? "done" : ""}>
         <span className="topic-dot" aria-hidden="true">{topic.covered ? "✓" : ""}</span>
         <span title={topic.name}>{labels[topic.name] ?? topic.name}</span>
         <small>{topic.covered ? "已推荐" : !data || topic.available === "near" ? "待补齐"
-          : topic.available === "far" ? "扩大到 ±600 有题" : "暂无可用题"}</small>
+          : topic.available === "far" ? `最近相差 ${topic.distance} 分` : "±600 内无题"}</small>
       </li>)}
     </ul>
   </section>;
@@ -84,8 +86,21 @@ function Recommendation({ session }: { session: Session }) {
       : change < 0 ? "至少一半题目遇到困难，本组降低难度。"
       : base === 800 && blocked * 2 >= sample ? "已达到最低推荐难度 800。"
       : "近期表现未触发难度调整。"}</p>
-    {focus?.focusTopic ? <p>第 1 题针对复盘中的{focus.focusSkillLabel ? "考点" : "主题"}「{focus.focusSkillLabel || labels[focus.focusTopic] || focus.focusTopic}」补练。</p>
-      : reinforcement && <p>样本中有 {reinforcement.sample} 道「{labels[reinforcement.topic] ?? reinforcement.topic}」题，其中 {reinforcement.blocked} 道遇到困难，安排第 1 题巩固这个主题。</p>}
+    {session.recommendation.feedback?.retry ? <p>第 1 题是「{focus.focusSkillLabel}」的替换练习，本次之后不会自动连续换题。</p>
+      : focus?.focusTopic ? <p>第 1 题针对复盘中的{focus.focusSkillLabel ? "考点" : "主题"}「{focus.focusSkillLabel || labels[focus.focusTopic] || focus.focusTopic}」补练。</p>
+      : reinforcement && <p>近期有 {reinforcement.sample} 道题涉及{reinforcement.skill ? "考点" : "主题"}「{focus?.focusSkillLabel ?? labels[reinforcement.topic] ?? reinforcement.topic}」，其中 {reinforcement.blocked} 道遇到困难，安排第 1 题巩固。</p>}
+    <ol className="recommendation-items">
+      {session.items.map(item => {
+        const delta = item.rating - session.target;
+        const topic = item.coverageTopic;
+        return <li key={item.position}>
+          <strong>{item.contest}{item.index}</strong>
+          <span>{delta === 0 ? "目标难度" : `难度 ${delta > 0 ? "+" : ""}${delta}`}</span>
+          {topic && <span>{item.newTags.includes(topic) ? "补齐" : "主分类"} · {labels[topic] ?? topic}</span>}
+          {!!item.skillLabels?.length && <span>考点 · {item.skillLabels.join("、")}</span>}
+        </li>;
+      })}
+    </ol>
     <small>主动跳过或至少 3 次有效提交后仍未通过，记为遇到困难。每题只统计一次。</small>
   </details>;
 }
@@ -135,10 +150,10 @@ export function PracticeList({ session, revision, takenAt, now, busy, onAction, 
         </div>
         <div className="problem-tags">
           {item.position === 1 && session.recommendation?.reinforcement && <span className="focus-tag">
-            近期巩固 · {labels[session.recommendation.reinforcement.topic] ?? session.recommendation.reinforcement.topic}
+            近期巩固 · {item.focusSkillLabel ?? labels[session.recommendation.reinforcement.topic] ?? session.recommendation.reinforcement.topic}
           </span>}
           {item.focusTopic && <span className="focus-tag">
-            {item.focusSkillLabel ? `考点补练 · ${item.focusSkillLabel}`
+            {item.focusSkillLabel ? `${session.recommendation?.feedback?.retry ? "换题巩固" : "考点补练"} · ${item.focusSkillLabel}`
               : `同主题练习 · ${labels[item.focusTopic] ?? item.focusTopic}`}
           </span>}
           {item.tags.map((tag) => {
@@ -148,6 +163,8 @@ export function PracticeList({ session, revision, takenAt, now, busy, onAction, 
             </span>;
           })}
         </div>
+        {item.position === 1 && session.recommendation?.feedback &&
+          <PracticeFeedback feedback={session.recommendation.feedback} rating={item.rating} />}
         {item.focusRequirement && <p className="muted">练习要求　{item.focusRequirement}</p>}
         {item.focusMistake && <p className="muted">易错点　{item.focusMistake}</p>}
         {item.focusRationale && <details className="review-materials">

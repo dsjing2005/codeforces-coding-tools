@@ -14,6 +14,8 @@ public:
     void unbindDeepSeek();
     JsonValue status(std::int64_t session, int position, const std::string &pendingAttempt = {});
     JsonValue cancel(std::int64_t session, int position, std::int64_t attempt);
+    JsonValue selectFocus(std::int64_t session, int position, std::int64_t run, int revision,
+                          bool dismiss, const std::string &topic, const std::string &skill);
     JsonValue acceptedSource(std::int64_t session, int position, std::int64_t submission);
     JsonValue request(std::int64_t session, int position, const std::string &action,
                       const std::string &text, const std::optional<std::string> &reflection,

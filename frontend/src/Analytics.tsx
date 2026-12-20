@@ -216,7 +216,9 @@ function Difficulty({ data }: { data: Report }) {
   );
 }
 
-function PracticeSuggestions({ skills, links }: {
+type BacklogNavigation = { onViewBacklog: (topic: string) => void };
+
+function PracticeSuggestions({ skills, links, onViewBacklog }: BacklogNavigation & {
   skills: Skill[]; links: Report["practiceLinks"];
 }) {
   const [chosen, setChosen] = useState("");
@@ -240,11 +242,13 @@ function PracticeSuggestions({ skills, links }: {
         </a>
         <small>{problem.difficulty ?? "未定级"} · 已尝试 {problem.attempts} 次 · {problem.day}</small>
       </li>)}</ul>
-    {pending > 3 && <small>共 {pending} 题未通过，显示最近尝试的 3 题。</small>}
+    <button className="button small" onClick={() => onViewBacklog(skill.tag)}>
+      查看{topics[skill.tag]}全部待补题（{pending}）
+    </button>
   </div>;
 }
 
-function Profile({ data, onViewDay, ...navigation }: ReportProps & FollowUpNavigation) {
+function Profile({ data, onViewDay, onViewBacklog, ...navigation }: ReportProps & FollowUpNavigation & BacklogNavigation) {
   const skills = Object.keys(topics).map(tag => data.skills.find(s => s.tag === tag) ??
     {tag,total:0,solved:0,first:0,timed:0,seconds:null,difficulty:null,score:0});
   const ordered = [...skills].sort((a,b) => Number(a.total<5)-Number(b.total<5) ||
@@ -272,7 +276,7 @@ function Profile({ data, onViewDay, ...navigation }: ReportProps & FollowUpNavig
       <div className="section-heading"><h2>薄弱知识点分析</h2><small>按综合分从低到高</small></div>
       <p>{weak.length ? "建议优先练习"+weak.map(s=>topics[s.tag]).join("、")+"，从接近当前 Rating 的题目开始。" :
         ordered[0].total<5 ? "每个方向至少尝试 5 题后再评估。" : "目前有足够样本的方向均达到良好水平。"}</p>
-      <PracticeSuggestions skills={ordered} links={data.practiceLinks}/>
+      <PracticeSuggestions skills={ordered} links={data.practiceLinks} onViewBacklog={onViewBacklog}/>
       <div className="table-scroll"><table><thead><tr>{["算法方向","尝试题数","平均难度","通过率","一次 AC 率","平均耗时","计时题数","综合分","评估"].map(t=><th key={t}>{t}</th>)}</tr></thead>
         <tbody>{ordered.map(s=><tr key={s.tag}><th scope="row">{topics[s.tag]}</th><td>{s.total}</td>
           <td>{s.difficulty ?? "—"}</td><td>{percent(s.solved,s.total)}</td><td>{percent(s.first,s.total)}</td>
@@ -290,7 +294,7 @@ function Profile({ data, onViewDay, ...navigation }: ReportProps & FollowUpNavig
   </div>;
 }
 
-export const Analytics = memo(function Analytics({ syncing, ready, revision, ...navigation }: FollowUpNavigation & {
+export const Analytics = memo(function Analytics({ syncing, ready, revision, ...navigation }: FollowUpNavigation & BacklogNavigation & {
   syncing: boolean; ready: boolean; revision: string; onViewDay: (day: string) => void;
 }) {
   const { data, error, retry } = useSnapshot<Report>("/api/analytics", revision);

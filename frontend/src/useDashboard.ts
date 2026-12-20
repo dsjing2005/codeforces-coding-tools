@@ -1,6 +1,7 @@
 import { useCallback, useRef, useState } from "react";
 import { call, usePolling } from "./api";
 import type { ReviewModel } from "./Review";
+import type { Feedback } from "./PracticeFeedback";
 
 export type Scope = "profile" | "rating" | "catalog" | "submissions" | "sources";
 export const topicLabels: Record<string, string> = {
@@ -14,6 +15,7 @@ export const topicLabels: Record<string, string> = {
 export type Item = {
   position: number; contest: number; index: string; title: string; rating: number;
   tags: string[]; newTags: string[]; skipped: boolean; focusTopic: string | null;
+  coverageTopic: string | null; skillLabels: string[];
   focusSkillLabel: string | null;
   focusRationale: string | null; focusReference: string | null; focusRequirement: string | null;
   focusMistake: string | null;
@@ -24,7 +26,8 @@ export type Session = {
   id: string; target: number; start: number; period: string; end: number | null;
   recommendation?: {
     base: number; sample: number; easy: number; blocked: number;
-    reinforcement?: { topic: string; sample: number; blocked: number };
+    feedback?: Feedback;
+    reinforcement?: { topic: string; skill?: string; sample: number; blocked: number };
   } | null;
   reminderAfter: number; items: Item[];
 };

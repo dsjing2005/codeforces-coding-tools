@@ -1,16 +1,20 @@
+-- Analytics and the paged backlog use the same problem keys and valid verdicts.
+CREATE OR REPLACE VIEW learning_attempts AS
+SELECT coalesce(p.contest_id,x.cf_contest_id) AS contest,
+       coalesce(p.problem_index,x.cf_problem_index) AS idx, x.problem_id,
+       x.submitted_at, x.cf_submission_id, x.verdict, x.verdict='OK' AS ac,
+       (x.submitted_at AT TIME ZONE 'Asia/Shanghai')::date AS day
+FROM submissions x LEFT JOIN problems p ON p.id=x.problem_id
+WHERE x.profile_id=1 AND x.verdict NOT IN ('TESTING','SKIPPED')
+  AND (x.problem_id IS NOT NULL OR (x.cf_contest_id IS NOT NULL AND x.cf_problem_index IS NOT NULL));
+
 -- A single on-demand snapshot. No source code or individual submissions leave the database.
 CREATE OR REPLACE VIEW learning_analytics AS
 WITH calendar AS (
     SELECT (statement_timestamp() AT TIME ZONE 'Asia/Shanghai')::date AS today,
            (SELECT rating FROM profiles WHERE id=1) AS rating
 ), attempts AS (
-    SELECT coalesce(p.contest_id,x.cf_contest_id) AS contest,
-           coalesce(p.problem_index,x.cf_problem_index) AS idx, x.problem_id,
-           x.submitted_at, x.cf_submission_id, x.verdict='OK' AS ac,
-           (x.submitted_at AT TIME ZONE 'Asia/Shanghai')::date AS day
-    FROM submissions x LEFT JOIN problems p ON p.id=x.problem_id
-    WHERE x.profile_id=1 AND x.verdict NOT IN ('TESTING','SKIPPED')
-      AND (x.problem_id IS NOT NULL OR (x.cf_contest_id IS NOT NULL AND x.cf_problem_index IS NOT NULL))
+    SELECT contest,idx,problem_id,submitted_at,cf_submission_id,ac,day FROM learning_attempts
 ), outcomes AS (
     SELECT contest,idx,max(problem_id) AS pid,min(day) AS first_day,
            max(submitted_at) AS last_attempt,count(*) AS attempts,
@@ -53,13 +57,17 @@ WITH calendar AS (
         'id',f.session_id::text,'position',f.position,'contest',p.contest_id,'index',p.problem_index,
         'title',p.title,'difficulty',f.recommended_rating,'topic',f.topic,'skill',k.label,
         'reinforcement',f.reinforcement,'attempts',f.attempts,
+        'retry',coalesce((s.recommendation->'feedback'->>'retry')::boolean,false),
         'day',(f.recommended_at AT TIME ZONE 'Asia/Shanghai')::date,
         'solvedDay',(f.accepted_at AT TIME ZONE 'Asia/Shanghai')::date,
         'state',CASE WHEN f.accepted_at>f.ended_at THEN 'late' ELSE f.outcome END,
         'origin',CASE WHEN r.id IS NOT NULL THEN jsonb_build_object(
-            'id',r.session_id::text,'position',r.position) END
+            'id',r.session_id::text,'position',r.position)
+            WHEN s.recommendation->'feedback'->>'retry'='true' THEN jsonb_build_object(
+            'id',s.recommendation->'feedback'->>'session','position',s.recommendation->'feedback'->'position') END
     ) AS entry
     FROM practice_follow_ups f JOIN problems p ON p.id=f.problem_id
+    JOIN practice_sessions s ON s.id=f.session_id
     LEFT JOIN practice_skills k ON k.skill_key=f.focus_skill
     LEFT JOIN practice_review_runs r ON r.id=f.focus_diagnosis_run_id
     CROSS JOIN calendar

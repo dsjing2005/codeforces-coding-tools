@@ -135,7 +135,8 @@ int main(int argc, char **argv) {
             const auto type = request->getParameter("type");
             return recordPage(*database, type, std::stoi(page),
                               request->getParameter("q"), request->getParameter("day"),
-                              request->getParameter(type == "reviews" ? "status" : "verdict"));
+                              request->getParameter(type == "reviews" ? "status" : "verdict"),
+                              request->getParameter("topic"), request->getParameter("sort"));
         });
         route("/api/dashboard", drogon::Get, work, port, [&](const Request &request) {
             auto body = dashboard(*database, request->getParameter("history") != "0",
@@ -181,6 +182,17 @@ int main(int argc, char **argv) {
             return analysis.status(parseSession(request->getParameter("id")),
                                    parsePosition(request->getParameter("position")),
                                    request->getParameter("pendingAttempt"));
+        });
+        route("/api/review/focus", drogon::Post, work, port, [&](const Request &request) {
+            const auto &body = *request->getJsonObject();
+            if (!body["id"].isString() || !body["position"].isInt() || body["position"].asInt()<1 ||
+                body["position"].asInt()>4 || !body["run"].isString() || !body["revision"].isInt() ||
+                !body["dismiss"].isBool() || !body["topic"].isString() || !body["skill"].isString()) {
+                throw ApiError(400, "无效的补练选择");
+            }
+            return analysis.selectFocus(parseSession(body["id"].asString()), body["position"].asInt(),
+                parseId(body["run"].asString(), "无效的复盘编号"), body["revision"].asInt(),
+                body["dismiss"].asBool(), body["topic"].asString(), body["skill"].asString());
         });
         route("/api/review/cancel", drogon::Post, work, port, [&](const Request &request) {
             const auto &body = *request->getJsonObject();

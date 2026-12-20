@@ -158,6 +158,9 @@ input { padding: 9px 13px; min-width: 0; }
 .recommendation { font-size: .86rem; line-height: 1.65; color: #425675; }
 .recommendation summary { cursor: pointer; color: #24549c; font-weight: 650; }
 .recommendation p { margin: 5px 0; }
+.recommendation-items { padding-left: 1.5rem; margin: 8px 0; }
+.recommendation-items li { padding: 2px 0; }
+.recommendation-items span { display: inline-block; margin-left: .8em; max-width: 95%; vertical-align: top; }
 .recommendation small { color: #58677d; font-size: .8rem; }
 .problem { padding: 18px 20px; }
 .problem.timing { border-color: #da886f; }
@@ -206,6 +209,12 @@ input { padding: 9px 13px; min-width: 0; }
 .review-decision, .assist-result { background: #f4f7fd; border-radius: 8px; padding: 10px 12px; }
 .review-decision ul, .review-timeline { padding-left: 20px; }
 .review-decision code { display: block; white-space: pre-wrap; overflow-wrap: anywhere; }
+.review-focus { display: grid; gap: 10px; min-width: 0; padding: 12px; border: 1px solid #c8d7ef; border-radius: 8px; }
+.review-focus strong { color: var(--navy); font-size: .94rem; }
+.review-focus p, .focus-preview { margin: 0; font-size: .86rem; line-height: 1.6; }
+.focus-selectors { display: grid; gap: 10px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr)); }
+.focus-selectors label { display: grid; gap: 5px; min-width: 0; color: #425675; font-size: .85rem; }
+.focus-selectors select { min-width: 0; width: 100%; padding: 7px; background: white; }
 .review-materials pre { overflow: auto; background: #f4f7fd; border-radius: 6px; padding: 8px; margin: 6px 0; }
 .review-text { white-space: pre-wrap; overflow-wrap: anywhere; }
 .assist { min-width:0; overflow-wrap:anywhere; }
@@ -215,7 +224,8 @@ input { padding: 9px 13px; min-width: 0; }
 .assist .button { white-space:normal; }
 
 .records { padding: 10px 22px 22px; min-width: 0; }
-.records .tabs { margin-top: 0; }
+.records .tabs { margin-top: 0; flex-wrap: wrap; }
+.backlog-summary { font-size: .86rem; line-height: 1.6; margin: 12px 0; }
 .record-filters, .record-pages { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
 .record-filters { margin: 16px 0 8px; font-size: .9rem; }
 .record-filters input[type=search] { flex: 1 1 235px; }
@@ -322,6 +332,9 @@ td.accepted { color: var(--green); font-weight: 650; }
   .record-filters { gap: 7px; }
   .record-filters input[type=search] { flex-basis: 100%; }
   .record-filters input[type=date] { flex: 1 1 130px; }
+  .backlog-filters input[type=search] { flex-basis: calc(100% - 65px); }
+  .backlog-filters select { order: 1; flex: 1 1 auto; }
+  .backlog-summary { margin-block: 8px; }
   .contest-tabs input { order: -1; flex-basis: 100%; margin-bottom: 0; }
   .contest-source span { white-space: nowrap; }
   .dashboard { grid-template-columns: 1fr; }

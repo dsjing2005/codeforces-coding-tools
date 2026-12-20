@@ -88,18 +88,19 @@ function App() {
     window.scrollTo(0, 0);
   }, [activeSession?.id, clearError]);
 
-  const showSubmissions = useCallback((day: string) => {
-    setRecordFilter({ ...initialFilter, type: "submissions", day });
+  const showRecords = useCallback((filter: typeof initialFilter) => {
+    setRecordFilter(filter);
     setSection("records");
     clearError();
     window.scrollTo(0, 0);
   }, [clearError]);
 
-  function returnToRecords() {
-    setSection("records");
-    clearError();
-    window.scrollTo(0, 0);
-  }
+  const showSubmissions = useCallback((day: string) =>
+    showRecords({ ...initialFilter, type: "submissions", day }), [showRecords]);
+  const showBacklog = useCallback((topic: string) =>
+    showRecords({ ...initialFilter, type: "backlog", topic }), [showRecords]);
+
+  function returnToRecords() { showRecords(recordFilter); }
 
   function bind(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -153,7 +154,7 @@ function App() {
       {section === "contests" ? <Contests /> : !data ? <p className="muted" role="status">正在连接本地服务…</p> :
         section === "analytics" ? (data.profile
           ? <Analytics syncing={data.job.running} ready={data.ready}
-              revision={practiceRevision} onViewDay={showSubmissions}
+              revision={practiceRevision} onViewDay={showSubmissions} onViewBacklog={showBacklog}
               restore={followUpReturn} onOpenFollowUp={showSession} />
           : <p className="notice">请先前往练习工作台绑定 Codeforces 账号并同步记录。</p>) :
         section === "records" && data.profile ?
@@ -199,7 +200,7 @@ function App() {
               </>}
           </div>
           <aside className="right-column">
-            <Coverage bound={!!data.profile} revision={[revision, data.session?.id].join("/")} />
+            <Coverage bound={!!data.profile} revision={practiceRevision} />
             {data.profile && <SyncPanel data={data} />}
             {data.profile && <SourceAuthorization configured={data.sourceConfigured}
               onAuthorize={(key, secret) => action("/api/sources", { key, secret })} />}
