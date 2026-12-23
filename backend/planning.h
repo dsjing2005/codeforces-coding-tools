@@ -15,6 +15,7 @@ struct Inputs {
 
 std::string currentPeriod(Database &db);
 Inputs load(Database &db, const std::string &period);
-JsonValue reviewOptions(Database &db, std::int64_t problem, const JsonValue &skills, const JsonValue &topics);
+JsonValue reviewOptions(Database &db, std::int64_t problem, std::int64_t session, int position,
+                        const JsonValue &skills, const JsonValue &topics);
 
 }  // namespace planning

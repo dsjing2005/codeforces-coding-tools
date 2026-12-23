@@ -1,4 +1,5 @@
 #include "review_protocol.h"
+#include "review_statement.h"
 #include "assist_protocol.h"
 #include <iostream>
 
@@ -16,6 +17,48 @@ void rejected(F action, int status = 502) {
         return;
     }
     throw std::runtime_error("invalid model result accepted");
+}
+
+void checkStatementExcerpt() {
+    check(review::statementExcerpt({}, true).isNull(), "missing statement became present");
+    auto statement = decodeJson(R"({"description":"compare","input":"a b","output":"max",
+        "examples":[{"input":"1 2","output":"2"}],"source":"cfdb","extra":"private"})");
+    statement["input"] = std::string(12500, 'n') + " END OF CONSTRAINTS";
+    statement["examples"][0]["output"] = std::string(1600, 'x');
+    const auto full = review::statementExcerpt(statement,true);
+    check(full["input"] == statement["input"] && full["examples"] == statement["examples"] &&
+          full["truncated"] == false && full["source"] == "cfdb" && !full.isMember("extra"),
+          "spare statement bytes were not shared");
+    for (const bool cloud : {false, true}) {
+        const std::size_t budget = cloud ? 78000 : 3970;
+        auto page = statement;
+        page["input"] = "n";
+        page["examples"][0]["input"] = std::string(budget, 'a');
+        page["examples"][1]["input"] = "3\n\n4";
+        page["examples"][1]["output"] = "4";
+        auto selected = review::statementExcerpt(page, cloud);
+        check(selected["truncated"] == true && selected["omittedExamples"] == 1u &&
+              selected["examples"].size() == 1 && selected["examples"][0]["sampleNumber"] == 2u &&
+              selected["examples"][0]["input"] == "3\n\n4" && selected["examples"][0]["output"] == "4",
+              "partial or renumbered sample");
+        page["examples"].clear();
+        std::string longText;
+        while (longText.size() < budget) longText += "界";
+        page["description"] = longText + "终点";
+        const auto clipped = review::statementExcerpt(page, cloud);
+        const auto excerpt = clipped["description"].asString();
+        const auto cut = excerpt.find("\n[…中间内容已省略…]\n");
+        check(clipped["truncatedFields"] == decodeJson(R"(["description"])") &&
+              clipped["truncated"] == true && !clipped.isMember("omittedExamples") &&
+              cut != std::string::npos && cut % 3 == 0 && excerpt.size() + 4 <= budget &&
+              excerpt.substr(excerpt.size() - std::string("终点").size()) == "终点" &&
+              excerpt.find("\n界") != std::string::npos, "invalid UTF-8 or lost constraints");
+        page["description"] = "compare";
+        for (int i=0; i<11; ++i) page["examples"].append(decodeJson(R"({"input":"1","output":"1"})"));
+        const auto many = review::statementExcerpt(page, cloud);
+        check(many["examples"].size() == (cloud ? 10u : 2u) &&
+              many["omittedExamples"] == (cloud ? 1u : 9u), "sample count cap");
+    }
 }
 
 void checkAssist() {
@@ -215,6 +258,7 @@ void checkLineQuotes() {
 int main() {
     try {
         checkEnvelope();
+        checkStatementExcerpt();
         checkAssist();
         checkEvidence();
         checkDiffLines();

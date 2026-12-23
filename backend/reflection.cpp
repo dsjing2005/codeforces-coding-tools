@@ -149,19 +149,28 @@ std::vector<WeakPoint> mentionsIn(const std::string &normalized) {
     return points;
 }
 
+// Lack of experience ("没用过") doesn't rule out a skill. Keep explicit
+// corrections consistent between model hints and saved-note recommendations.
+bool rulesOut(const std::string &clause) {
+    const char *const excluded[] = {"不是", "并非", "不用", "不需要", "没卡", "不卡", "没有卡",
+                                    "不再卡", "不会卡", "不会再卡", "已经会", "掌握了", "没问题",
+                                    "已掌握", "会了", "不难", "已解决", "无关", "排除", "没关系"};
+    if (contains(clause, excluded)) return true;
+    const char *const unfamiliar[] = {"没用过", "没有用过", "没有使用过", "没使用过", "没用好", "没有用好"};
+    const char *const unused[] = {"没用", "没有用", "没有使用", "没使用"};
+    return contains(clause, unused) && !contains(clause, unfamiliar);
+}
+
 }  // namespace
 
 // Clause-level hints for model review only. They never schedule work.
 ReportPoints reportPoints(const std::string &text) {
     const char *const separators[] = {"。", "，", ",", "；", ";", "但", "而是", "不过", "其实", "\n"};
-    const char *const excluded[] = {"不是", "并非", "没用", "没有用", "不用", "不需要",
-                                    "没有使用", "没卡", "不卡", "没有卡", "已经会", "掌握了", "没问题",
-                                    "已掌握", "会了", "不难", "已解决", "无关", "排除", "没关系"};
     const char *const difficulty[] = {"卡在", "卡住", "不会", "没想到", "不懂", "不理解", "不知道",
                                       "搞不清", "没弄懂", "问题在", "出错", "写错", "不熟", "需要补"};
     ReportPoints result;
     for (const auto &part : split(lowercase(text), separators)) {
-        const bool ruledOut = contains(part, excluded);
+        const bool ruledOut = rulesOut(part);
         const bool explicitIssue = !ruledOut && contains(part, difficulty);
         for (const auto &point : mentionsIn(part)) {
             appendUnique(ruledOut ? result.excluded : result.mentioned, point);
@@ -173,15 +182,14 @@ ReportPoints reportPoints(const std::string &text) {
 
 std::vector<WeakPoint> weakPoints(const std::string &reflection) {
     const char *const breaks[] = {"。", "！", "？", "；", ".", "!", "?", ";", "\n"};
-    const char *const clauses[] = {"，", ",", "但是", "但", "不过", "可是"};
+    const char *const clauses[] = {"，", ",", "但是", "但", "不过", "可是", "而是"};
     const char *const difficulty[] = {
         "卡住", "卡在", "没想到", "没想出", "没有想到", "想不出", "想不到",
         "不会", "不熟", "没思路", "没看出来", "写不出", "做不出", "需要补",
     };
     const char *const ease[] = {
         "一眼就", "一眼看出", "一眼想", "立刻想", "马上想", "很快想", "直接想", "一下就", "顺利",
-        "没卡住", "没有卡住", "不再卡住", "没卡在", "没有卡在", "不再卡在",
-        "不会卡", "没再卡", "不会再卡", "不是不会", "不需要补", "不用补",
+        "没再卡",
     };
     const char *const steps[] = {"边界", "端点", "转移", "判定", "更新", "复杂度", "证明"};
     const auto text = lowercase(reflection);
@@ -191,6 +199,10 @@ std::vector<WeakPoint> weakPoints(const std::string &reflection) {
         std::vector<WeakPoint> previous;
         for (const auto &clause : split(sentence, clauses)) {
             const auto explicitTopics = topicsIn(clause);
+            if (rulesOut(clause)) {
+                previous.clear();
+                continue;
+            }
             if (contains(clause, difficulty) && !contains(clause, ease)) {
                 if (!explicitTopics.empty()) {
                     for (const auto &topic : explicitTopics) {

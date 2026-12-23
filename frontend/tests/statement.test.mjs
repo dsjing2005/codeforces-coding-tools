@@ -40,6 +40,16 @@ test("partial official text identifies missing diagrams and incomplete samples",
   }
 });
 
+test("public sources follow server configuration and identify a cfdb snapshot", () => {
+  const render = info => renderComponent(StatementStatus, { info, busy: false });
+  assert.match(render({state:"unchecked",mirrors:["luogu","cfdb"]}), /Codeforces.*洛谷.*cfdb/);
+  assert.doesNotMatch(render({state:"unchecked",mirrors:[]}), /洛谷|cfdb/);
+  const html = render({state:"fallback",source:"cfdb",message:"HTTP 403"});
+  assert.match(html, /cfdb 英文题面快照/);
+  assert.match(html, /重试官方题面/);
+  assert.doesNotMatch(html, /洛谷|官方题面已缓存/);
+});
+
 test("manual entry requires all three fields and escapes HTML", () => {
   const render = saved => renderComponent(ManualStatement, { saved, disabled:false, label:"DeepSeek" });
   assert.match(render("Only a description"), /disabled/);

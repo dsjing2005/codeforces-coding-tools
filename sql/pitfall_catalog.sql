@@ -16,6 +16,12 @@ WHERE (practice_skills.topic, practice_skills.label, practice_skills.criterion, 
     IS DISTINCT FROM (excluded.topic, excluded.label, excluded.criterion, excluded.exact_match_only);
 
 WITH marks (contest_id, problem_index, skill_key, rationale, common_mistake, requirement, editorial) AS (VALUES
+    (772, 'A', 'binary_search_float_bounds', '总耗电功率大于充电功率时，初始总电量除以功率差给出运行时间上界。', '未先判断可以无限供电的情形，或将总电量耗尽的时间直接当成一定可行的答案。', '先判断无限供电，再证明有限时间上界，用某台设备提前缺电的例子检验可行性。', NULL),
+    (578, 'C', 'binary_search_float_termination', '减去实数 x 后，最大子段和随 x 下降，最小子段和的相反数随 x 上升，可以二分两者的交点。', '只控制 x 的绝对误差，忽略长度为 n 的子段和会将误差放大至 n 倍。', '按子段长度推导误差界，用固定轮数和足够精度逼近交点，最后输出最小弱度。', NULL),
+    (1702, 'E', 'graphs_coloring', '把骨牌作为顶点，同一数字出现的两张骨牌必须异色。', '只检查每个数字出现两次，漏掉同一张牌上数字相同或冲突图有奇环。', '先检查数字出现次数和牌内重复，再对每个连通块染色，用两个互不相交的三角形测试。', NULL),
+    (908, 'D', 'dp_probability', '记录已有 a 的数量和 ab 子序列数，加入 b 时新增的配对数等于已有 a 的数量。', '下一次加入 b 足以越过阈值时立刻结束，漏掉等待 b 期间继续出现的 a。', '把首次出现 a 之前的等待单独处理，推导下一次 b 必定结束时的条件期望，用阈值为一的情形核对。', NULL),
+    (1567, 'E', 'data_structures_segment_merge', '左右相邻端点非递减时，跨界子数组数等于左侧非递减后缀长度乘右侧非递减前缀长度。', '端点相等时漏掉跨界贡献，或左段没有整体有序时仍延长合并后的前缀。', '设计前后缀、端点和计数的合并规则，用全相等数组和单点修改破坏连接的情况验证。', NULL),
+    (1428, 'C', 'data_structures_stack', '可删除的两个模式都以 B 结尾，读到 B 时可以和栈顶的任意一个字符抵消。', '只匹配 AB 而漏掉 BB，或在栈为空时直接丢弃 B。', '用栈追踪每个前缀的剩余字符，分别检查单个 B、连续 B 和多次连锁抵消。', NULL),
     (466, 'A', 'brute_force_integer_remainder', '固定套票数后，剩余行程可买单票，也可再买一套。', '只比较单次均价，漏掉最后一套有空余仍更便宜的情形。', '比较全单票、整套加零散票、全部买套票三种总价。', NULL),
     (996, 'A', 'brute_force_integer_remainder', '每种大面额都是下一种小面额的整数倍，可以逐级兑现。', '整除得到张数后仍拿原金额换下一种钞票。', '逐级记录张数和余款，证明凑齐一张大钞时可以合并。', NULL),
     (1296, 'B', 'brute_force_integer_remainder', '每花满十元返一元，返还的钱可以和未花完的零钱一起再用。', '下一轮只保留返现，或把最后不足十元的钱漏掉。', '分别跟踪累计消费和余额，用 19 元验证能否再次返现。', NULL),

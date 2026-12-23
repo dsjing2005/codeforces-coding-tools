@@ -1,5 +1,5 @@
 import type { ReviewState, SubmissionInfo } from "./reviewState";
-import { statementGaps } from "./Statement";
+import { statementGaps, statementOrigin } from "./Statement";
 
 // Only cloud reviews retain the full text. A clipped local excerpt must never
 // be offered as a replacement for the shared supplement.
@@ -15,10 +15,13 @@ export function ReviewSupplement({ review, draft, disabled, onEdit }: {
   const previous = previousSupplement(review);
   const info = review.statementInfo;
   const missing = info?.state === "unavailable" || info?.state === "fallback" || statementGaps(info) ||
-    (review.perception?.truth.statement === null && (!info || info.state === "unchecked"));
+    review.perception?.truth.statement?.truncated ||
+    (review.perception && info?.state === "unchecked") || (review.perception?.truth.statement === null && !info);
   if (!missing && !review.statement && draft === undefined && !previous) return null;
   return <>
     <label>补充题面（可选）
+      {review.perception?.truth.statement?.truncated &&
+        <small className="muted">上次分析使用了题面节选，可在这里补充被省略的约束或样例。</small>}
       <textarea rows={2} value={draft ?? review.statement} maxLength={4000} disabled={disabled}
         onChange={event => onEdit(event.target.value)}
         placeholder="粘贴题目描述、输入、输出或样例" />
@@ -61,10 +64,13 @@ export function evidenceChanges(review: ReviewState) {
   const changes = submissions.timeline && review.currentSubmissions
     ? submissionChanges(submissions.timeline, review.currentSubmissions) : [];
   const state = review.statementInfo?.state;
-  if ((state === "cached" || state === "fetched") && (!statement || statement.source === "luogu"))
+  const source = review.statementInfo?.source ?? "luogu";
+  if ((state === "cached" || state === "fetched") && (!statement || statement.source))
     changes.push("已获取官方题面");
-  else if (state === "fallback" && !statement)
-    changes.push("已获取洛谷转载题面");
+  else if (state === "fallback" && source !== statement?.source)
+    changes.push("已获取" + statementOrigin(source));
+  else if (statement && (state === "unchecked" || state === "unavailable"))
+    changes.push(`上次使用的题面（${statementOrigin(statement.source)}）当前不可用`);
   if (previousSupplement(review) !== undefined)
     changes.push("已保存的补充题面有变化");
   return changes;

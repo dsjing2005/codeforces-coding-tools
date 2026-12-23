@@ -1,7 +1,7 @@
 import type { ModelSelection } from "./model";
 import type { Feedback, Variant } from "./PracticeFeedback";
 import type { Focus, Target } from "./ReviewFocus";
-import type { StatementInfo } from "./Statement";
+import type { StatementInfo, StatementMirror } from "./Statement";
 
 export type ReviewLocation = { id: string; position: number };
 export type SubmissionInfo = { id: string; verdict: string | null; hasSource: boolean };
@@ -19,8 +19,10 @@ export type Material = {
     previousChoice?: Target;
   };
   truth: { tags: string[]; statement?: {
-    url: string; source?: "luogu"; description: string; input: string; output: string; note?: string; truncated: boolean;
-    examples: { input: string; output: string }[];
+    url: string; source?: StatementMirror; description: string; input: string; output: string; note?: string; truncated: boolean;
+    truncatedFields?: ("description" | "input" | "output" | "note")[];
+    omittedExamples?: number;
+    examples: { input: string; output: string; sampleNumber?: number }[];
   } | null; submissions: { total: number; withSource: number;
     timeline: (SubmissionInfo & { time: number })[];
     adjacentDiffs: { before: string; after: string; diff: string; truncated: boolean }[];
@@ -66,8 +68,16 @@ export type ReviewState = {
   answers?: { question: string; answer: string }[];
   answerStart?: number;
   history: Related[];
+  queueReviewAfter?: number | null;
   focus?: Focus | null;
 };
+
+// A different skill can take the first slot when its spacing period ends,
+// even if that skill's panel isn't open or in this problem's history.
+export function nextReviewTime(review: ReviewState | null) {
+  return Math.min(review?.queueReviewAfter ?? Infinity,
+    ...(review?.history ?? []).map(entry => entry.reviewAfter ?? Infinity));
+}
 
 // Only changes to this problem's inputs can invalidate other open previews.
 // A refreshed history is itself an output of the queue and must not trigger another refresh.

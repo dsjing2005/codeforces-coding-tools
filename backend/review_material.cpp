@@ -1,4 +1,5 @@
 #include "review_material.h"
+#include "review_statement.h"
 #include "planning.h"
 #include "reflection.h"
 
@@ -10,7 +11,7 @@ JsonValue itemContext(Database &db, std::int64_t session, int position) {
     auto item = queryJson(db, R"(
         SELECT jsonb_build_object('problemId',p.id,'contest',p.contest_id,'index',p.problem_index,
             'title',p.title,'tags',to_jsonb(p.tags),'reflection',i.reflection,
-            'originRun',coalesce(i.focus_diagnosis_run_id,0),
+            'session',i.session_id,'position',i.position,'originRun',coalesce(i.focus_diagnosis_run_id,0),
             'statement',coalesce(t.statement,''),'answers',coalesce(r.answers,'[]'::jsonb),
             'answerStart',coalesce(r.answer_start,0))
         FROM practice_items i JOIN practice_sessions s ON s.id=i.session_id AND s.profile_id=1
@@ -95,50 +96,18 @@ JsonValue practiceContext(Database &db, std::int64_t session, int position) {
     )", session, position);
 }
 
-void addOptions(Database &db, JsonValue &input, std::int64_t problem, JsonValue priority, const JsonValue &topics) {
+void addOptions(Database &db, JsonValue &input, const JsonValue &item, JsonValue priority, const JsonValue &topics) {
     const JsonValue &material = input;
     for (const auto &choice : material["practiceContext"])
         if (choice["skillKey"].isString()) priority.append(choice["skillKey"]);
     for (const auto &skill : material["truth"]["skillOptions"])
         if (skill.isMember("catalogRationale")) priority.append(skill["key"]);
-    auto options = planning::reviewOptions(db, problem, priority, topics);
+    auto options = planning::reviewOptions(db, item["problemId"].asInt64(), item["session"].asInt64(),
+                                          item["position"].asInt(), priority, topics);
     if (options.empty()) return;
     int number = 0;
     for (auto &option : options) option["ref"] = "V" + std::to_string(++number);
     input["variantOptions"] = std::move(options);
-}
-
-JsonValue statementExcerpt(const JsonValue &statement, bool cloud) {
-    if (statement.isNull()) return {};
-    JsonValue excerpt(Json::objectValue);
-    excerpt["url"] = statement["url"];
-    for (const auto *key : {"time-limit","memory-limit","missingImage","interactive","incomplete","source"})
-        if (statement.isMember(key)) excerpt[key] = statement[key];
-    bool truncated = false;
-    const auto clip = [&](const JsonValue &text, std::size_t limit) {
-        const auto original = text.asString();
-        auto prefix = utf8Prefix(original, limit);
-        truncated = truncated || prefix.size() != original.size();
-        return prefix;
-    };
-    excerpt["description"] = clip(statement["description"], cloud ? 24000 : 1500);
-    excerpt["input"] = clip(statement["input"], cloud ? 12000 : 950);
-    excerpt["output"] = clip(statement["output"], cloud ? 6000 : 400);
-    if (statement.isMember("note")) excerpt["note"] = clip(statement["note"], cloud ? 6000 : 400);
-    auto &samples = excerpt["examples"];
-    samples = JsonValue(Json::arrayValue);
-    for (const auto &example : statement["examples"]) {
-        if (samples.size() == (cloud ? 10u : 2u)) {
-            truncated = true;
-            break;
-        }
-        JsonValue sample(Json::objectValue);
-        sample["input"] = clip(example["input"], cloud ? 1500 : 180);
-        sample["output"] = clip(example["output"], cloud ? 1500 : 180);
-        samples.append(std::move(sample));
-    }
-    excerpt["truncated"] = truncated;
-    return excerpt;
 }
 
 JsonValue perceive(Database &db, const JsonValue &item, const JsonValue &statement,
@@ -148,6 +117,7 @@ JsonValue perceive(Database &db, const JsonValue &item, const JsonValue &stateme
     facts["title"] = item["title"];
     facts["tags"] = item["tags"];
     facts["statement"] = statementExcerpt(statement, cloud);
+    const auto &excerpt = facts["statement"];
     facts["topicOptions"] = context["topicOptions"];
     const auto &answers = item["answers"];
     const auto firstAnswer = std::max(item["answerStart"].asUInt(), answers.size() > 2 ? answers.size() - 2 : 0u);
@@ -196,7 +166,7 @@ JsonValue perceive(Database &db, const JsonValue &item, const JsonValue &stateme
         item["contest"].asInt64(), item["index"].asString(), encodeJson(mentioned));
     if (cloud) {
         try {
-            addOptions(db, input, item["problemId"].asInt64(), mentioned, candidateTopics);
+            addOptions(db, input, item, mentioned, candidateTopics);
         } catch (const drogon::orm::DrogonDbException &) {
             // The shortlist is optional. Keep the evidence and skill vocabulary intact.
             LOG_WARN << "Review shortlist unavailable, continuing with diagnosis only.";
@@ -209,7 +179,7 @@ JsonValue perceive(Database &db, const JsonValue &item, const JsonValue &stateme
         reports["reflectionRef"] = "R1";
     }
     const bool partial = statement["missingImage"] == true || statement["incomplete"] == true ||
-                         statement["source"] == "luogu";
+                         statement.isMember("source") || excerpt["truncated"] == true;
     const auto supplement = item["statement"].asString();
     reports["knownStatement"] = cloud ? supplement :
         utf8Prefix(supplement, statement.isNull() ? 3300 : partial ? 1200 : 0);
@@ -229,6 +199,9 @@ JsonValue perceive(Database &db, const JsonValue &item, const JsonValue &stateme
         missing.append("未获取官方题面，可补充题意和约束");
     if (statement["missingImage"] == true) missing.append("官方题面中的图片未读取");
     if (statement["incomplete"] == true) missing.append("官方样例未完整提取");
+    if (excerpt.isMember("truncatedFields")) missing.append("题面文字超出复盘长度限制，仅保留相关段落的开头和结尾");
+    if (excerpt.isMember("omittedExamples"))
+        missing.append("受复盘长度或数量限制，已省略 " + std::to_string(excerpt["omittedExamples"].asUInt()) + " 组样例");
     if (supplement.size() > reports["knownStatement"].asString().size())
         missing.append(reports["knownStatement"].asString().empty() ?
             "本地模型已有官方题面，未附加补充题面" : "补充题面已按模型上下文裁剪");

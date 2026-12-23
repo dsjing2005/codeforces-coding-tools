@@ -11,6 +11,11 @@ const hint = {
 };
 const show = run => render(AssistResult, {run, nextLabel: "云端 DeepSeek", saved: "", disabled: false});
 
+test("cfdb hints and historical results keep the correct source", () => {
+  assert.match(show({...hint, source:"cfdb"}), /cfdb 英文题面快照/);
+  assert.match(show({...hint, stale:true, resultSource:"cfdb"}), /上次成功结果.*cfdb 英文题面快照/);
+});
+
 test("generation uses the visible run for that hint level or solution only", () => {
   const runs = [hint, {id: "42", level: 0}];
   const request = level => assistRequest(runs, level, "deepseek-flash", "new_request");

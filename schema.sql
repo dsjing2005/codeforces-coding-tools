@@ -242,6 +242,15 @@ CREATE TABLE IF NOT EXISTS problem_statement_failures (
 );
 -- A verified alternate copy lives only until the official page is recovered.
 ALTER TABLE problem_statement_failures ADD COLUMN IF NOT EXISTS fallback jsonb;
+ALTER TABLE problem_statement_failures ADD COLUMN IF NOT EXISTS mirror_issues jsonb;
+
+-- Keep pre-upgrade caches usable, but never reuse them after a catalog rename.
+ALTER TABLE problem_statement_cache ADD COLUMN IF NOT EXISTS catalog_title text;
+ALTER TABLE problem_statement_failures ADD COLUMN IF NOT EXISTS catalog_title text;
+UPDATE problem_statement_cache c SET catalog_title=p.title
+FROM problems p WHERE c.problem_id=p.id AND c.catalog_title IS NULL;
+UPDATE problem_statement_failures f SET catalog_title=p.title
+FROM problems p WHERE f.problem_id=p.id AND f.catalog_title IS NULL;
 
 CREATE TABLE IF NOT EXISTS practice_assist_runs (
     id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -557,12 +566,13 @@ SELECT d.run_id,d.profile_id,d.problem_id,d.topic,d.issue_key,d.skill_key,d.topi
             WHEN f.outcome='accepted' AND f.focus_skill IS NULL AND f.outcome_at>=d.completed_at THEN 'topic_done'
             WHEN f.outcome IN ('skipped','blocked') AND f.previous_outcome IN ('skipped','blocked')
                  THEN 'reassess'
-            WHEN history.round_accepted=1 AND f.outcome='accepted'
+            -- A late solve of an older variant starts spacing too. Keep the
+            -- newest assignment as the independent difficulty signal.
+            WHEN history.round_accepted=1
                  AND history.last_success>CURRENT_TIMESTAMP-INTERVAL '24 hours'
                  AND NOT EXISTS (
                      SELECT 1 FROM practice_progress i WHERE i.profile_id=d.profile_id
                        AND i.recommended_at>history.last_success AND i.accepted_at IS NOT NULL
-                       AND i.session_id<>f.session_id
                  ) THEN 'spacing'
             ELSE 'ready' END AS schedule,
        f.variant_problem_id AS feedback_problem_id,f.session_id AS feedback_session,

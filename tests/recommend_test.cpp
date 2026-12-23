@@ -1,4 +1,5 @@
 #include "focus_plan.h"
+#include "reflection.h"
 
 #include <algorithm>
 #include <iostream>
@@ -20,6 +21,40 @@ Candidate problem(int id, int rating, bool marked = true) {
     c.tags.insert("dp");
     if (marked) c.skills.insert("transition");
     return c;
+}
+
+void reflections() {
+    for (const auto *text : {"我以前没用过单调栈，这题不知道什么时候弹栈", "没有使用过单调栈", "没用好单调栈"}) {
+        const auto hints = reportPoints(text);
+        check(hints.excluded.empty() && hints.mentioned.size() == 1 &&
+              hints.mentioned.front().skill == "data_structures_monotonic_stack", "unfamiliar skill ruled out");
+    }
+    const auto correction = "不是卡在单调栈，而是卡在二分图染色";
+    const auto points = weakPoints(correction);
+    check(points.size() == 1 && points.front().skill == "graphs_coloring", "saved note ignored correction");
+    const auto hints = reportPoints(correction);
+    check(hints.excluded.size() == 1 && hints.excluded.front().skill == "data_structures_monotonic_stack" &&
+          hints.difficulties.size() == 1 && hints.difficulties.front().skill == "graphs_coloring",
+          "model hints ignored correction");
+    check(!reportPoints("本题没用单调栈").excluded.empty(), "explicit exclusion lost");
+    check(weakPoints("不是不会二分，边界更新没卡住").empty(), "negation scheduled a note");
+}
+
+void difficulty() {
+    std::vector<Performance> recent(4, {"dp", Outcome::blocked, "transition"});
+    check(planPractice(1200, recent).target == 1200 && planPractice(1200, recent).priorities.empty(),
+          "small sample adjusted the plan");
+    recent.push_back({"dp", Outcome::easy, "transition"});
+    const auto plan = planPractice(1200, recent);
+    check(plan.target == 1100 && plan.blocked == 4 && plan.easy == 1 && plan.sample == 5 &&
+          plan.priorities.size() == 2 && plan.priorities.front().skill == "transition", "blocked threshold");
+    check(planPractice(800, recent).target == 800, "difficulty below floor");
+    recent.assign(7, {"math", Outcome::easy, ""});
+    recent.resize(10, {"dp", Outcome::neutral, ""});
+    check(planPractice(1200, recent).target == 1300, "70 percent threshold");
+    recent.back().outcome = Outcome::blocked;
+    recent.front().outcome = Outcome::neutral;
+    check(planPractice(1200, recent).target == 1200, "premature promotion");
 }
 
 void ranking() {
@@ -163,6 +198,8 @@ void competingSuggestions() {
 
 int main() {
     try {
+        reflections();
+        difficulty();
         ranking();
         reservations();
         competingNotes();

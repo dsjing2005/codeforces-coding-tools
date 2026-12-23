@@ -6,6 +6,7 @@ import { PracticeFeedback, VariantAdvice } from "./PracticeFeedback";
 import { choiceLabels, targetLabel } from "./ReviewFocus";
 import { scheduleLabels, type ReviewLocation, type Material, type Related, type Evidence } from "./reviewState";
 import { topicLabels } from "./topics";
+import { statementOrigin } from "./Statement";
 
 const issueNames: Record<string, string> = {
   boundary_update: "区间边界更新", initialization: "初始化", state_transition: "状态转移",
@@ -23,8 +24,9 @@ export const Materials = memo(function Materials({ perception, id, position, mod
   const { truth, userReport, missing } = perception;
   const { assignment, previousChoice } = perception.practiceContext ?? {};
   const { statement, submissions } = truth;
-  const statementLabel = statement?.source === "luogu" ? "洛谷转载英文题面" :
+  const statementLabel = statement?.source ? statementOrigin(statement.source) :
     perception.statementInfo?.state === "cached" ? "官方题面缓存" : "官方题面";
+  const clipped = statement?.truncatedFields;
   return <details className="review-materials">
     <summary>{previous ? "上次分析材料" : "分析材料"}{model && " · " + modelLabel(model)}</summary>
     <p><strong>题面来源</strong>　{statement
@@ -44,15 +46,18 @@ export const Materials = memo(function Materials({ perception, id, position, mod
     {truth.tags.length > 0 && <p>题目标签　{truth.tags.join("、")}</p>}
     {statement && <details>
       <summary>{statementLabel}{statement.truncated ? "（节选）" : ""}</summary>
-      <p className="review-text">{statement.description}</p>
-      <p className="review-text"><strong>输入</strong>　{statement.input}</p>
-      <p className="review-text"><strong>输出</strong>　{statement.output}</p>
+      {statement.truncated && !clipped && !statement.omittedExamples &&
+        <p className="muted">这份历史记录未标明省略位置，题面或样例可能不完整。</p>}
+      <p className="review-text">{clipped?.includes("description") && <strong>题目描述（节选）　</strong>}{statement.description}</p>
+      <p className="review-text"><strong>输入{clipped?.includes("input") && "（节选）"}</strong>　{statement.input}</p>
+      <p className="review-text"><strong>输出{clipped?.includes("output") && "（节选）"}</strong>　{statement.output}</p>
+      {!!statement.omittedExamples && <p className="muted">此次复盘省略了 {statement.omittedExamples} 组样例，仅展示发送给模型的完整样例。</p>}
       {statement.examples.map((example, index) => <div key={index}>
-        <strong>样例 {index + 1}</strong>
+        <strong>样例 {example.sampleNumber ?? index + 1}</strong>
         <p>输入</p><pre>{example.input}</pre>
         <p>输出</p><pre>{example.output}</pre>
       </div>)}
-      {statement.note && <p className="review-text"><strong>备注</strong>　{statement.note}</p>}
+      {statement.note && <p className="review-text"><strong>备注{clipped?.includes("note") && "（节选）"}</strong>　{statement.note}</p>}
       <p><a href={statement.url} target="_blank" rel="noreferrer">查看 Codeforces 原题</a></p>
     </details>}
     <ul className="review-timeline">{submissions.timeline.map((entry) => <li key={entry.id}>

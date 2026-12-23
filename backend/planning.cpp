@@ -2,6 +2,7 @@
 #include "practice.h"
 #include "reflection.h"
 #include <algorithm>
+#include <map>
 
 namespace planning {
 namespace {
@@ -137,7 +138,16 @@ void addDiagnoses(Database &db, practice::FocusQueue &queue) {
     }
 }
 
-void applyRecentFeedback(Database &db, practice::FocusQueue &queue) {
+struct Schedule {
+    practice::FocusQueue queue;
+    // Only the latest blocked assignment for each skill can carry its cap into a new diagnosis.
+    std::map<std::string, practice::Feedback> support;
+};
+
+Schedule scheduledQueue(Database &db) {
+    Schedule schedule;
+    auto &queue = schedule.queue;
+    addDiagnoses(db, queue);
     const auto recent = db.execSqlSync(R"(
         WITH latest AS (
             SELECT DISTINCT ON (focus_skill) f.*
@@ -164,19 +174,8 @@ void applyRecentFeedback(Database &db, practice::FocusQueue &queue) {
         const practice::Feedback feedback{row["session_id"].as<std::int64_t>(), row["position"].as<int>(),
             row["contest_id"].as<std::int64_t>(), row["problem_index"].as<std::string>(),
             row["recommended_rating"].as<int>(), row["attempts"].as<int>(), row["outcome"].as<std::string>()};
-        if (queue.reservedSkills.count(skill)) {
-            // A new round resets progress. If opened on the latest blocked exercise
-            // itself, keep its difficulty limit until the round has its own feedback.
-            if (feedback.needsSupport()) {
-                for (auto &note : queue.notes) {
-                    if (note.diagnosisRun && note.exactMatchOnly && !note.feedback && note.skill == skill &&
-                        note.session == feedback.session && note.position == feedback.position) {
-                        note.feedback = feedback;
-                    }
-                }
-            }
-            continue;
-        }
+        if (feedback.needsSupport()) schedule.support.emplace(skill, feedback);
+        if (queue.reservedSkills.count(skill)) continue;
         // Unowned notes and automatic reinforcement can get one no-harder retry.
         if (!row["focus_diagnosis_run_id"].isNull() || feedback.outcome == "accepted") continue;
         queue.reservedSkills.insert(skill);
@@ -185,24 +184,30 @@ void applyRecentFeedback(Database &db, practice::FocusQueue &queue) {
         queue.notes.push_back({feedback.session, feedback.position, row["problem_id"].as<std::int64_t>(),
                               row["topic"].as<std::string>(), 0, skill, true, feedback});
     }
-}
-
-practice::FocusQueue scheduledQueue(Database &db) {
-    practice::FocusQueue queue;
-    addDiagnoses(db, queue);
-    applyRecentFeedback(db, queue);
-    return queue;
+    for (auto &note : queue.notes) {
+        if (!note.diagnosisRun || !note.exactMatchOnly || note.feedback) continue;
+        const auto it = schedule.support.find(note.skill);
+        if (it != schedule.support.end() && it->second.session == note.session &&
+            it->second.position == note.position) note.feedback = it->second;
+    }
+    return schedule;
 }
 
 practice::FocusQueue focusQueue(Database &db) {
-    auto queue = scheduledQueue(db);
+    auto queue = scheduledQueue(db).queue;
     const auto rows = db.execSqlSync(R"(
         SELECT i.session_id,i.position,i.problem_id,i.reflection
         FROM practice_items i JOIN practice_sessions s ON s.id=i.session_id
         LEFT JOIN practice_reviews c ON c.session_id=i.session_id AND c.position=i.position
         WHERE s.profile_id=1 AND i.reflection_used_at IS NULL
           AND i.reflection_updated_at>=CURRENT_TIMESTAMP-INTERVAL '14 days'
-          AND c.state IS NULL
+          AND (c.state IS NULL OR (
+              c.state NOT IN ('queued','running') AND i.reflection_updated_at>c.updated_at
+              AND i.reflection IS DISTINCT FROM (
+                  SELECT r.reflection FROM practice_review_runs r
+                  WHERE r.session_id=i.session_id AND r.position=i.position ORDER BY r.id DESC LIMIT 1
+              )
+          ))
           AND NOT EXISTS (
             SELECT 1 FROM practice_review_runs r
             WHERE r.session_id=i.session_id AND r.position=i.position AND r.reflection=i.reflection
@@ -294,26 +299,39 @@ Inputs load(Database &db, const std::string &period) {
 
 // A bounded sample for comparing exercises, independent of the diagnostic
 // vocabulary. Never restrict a diagnosis to skills with available exercises.
-JsonValue reviewOptions(Database &db, std::int64_t problem, const JsonValue &skills, const JsonValue &topics) {
+JsonValue reviewOptions(Database &db, std::int64_t problem, std::int64_t session, int position,
+                        const JsonValue &skills, const JsonValue &topics) {
     const auto period = currentPeriod(db);
     const auto target = practicePlan(db, period).target;
-    const auto queue = scheduledQueue(db);
+    const auto schedule = scheduledQueue(db);
+    std::string supportSkill;
+    int aim = target, ceiling = target + practice::standardWindow;
+    for (const auto &[skill, feedback] : schedule.support) {
+        if (feedback.session != session || feedback.position != position) continue;
+        supportSkill = skill;
+        aim = feedback.aim(target);
+        ceiling = feedback.rating;
+        break;
+    }
     JsonValue reserved(Json::arrayValue);
-    for (auto id : queue.reservedProblems) reserved.append(Json::Int64(id));
+    for (auto id : schedule.queue.reservedProblems) reserved.append(Json::Int64(id));
     return queryJson(db, R"(
-        WITH pool AS (
+        WITH eligible AS (
             SELECT p.id,m.skill_key,m.rationale,m.practice_requirement,m.common_mistake,
-                   abs(p.rating-$2::int) AS distance,
-                   CASE WHEN $3::jsonb ? m.skill_key THEN 0 ELSE 1 END AS priority,
-                   row_number() OVER (PARTITION BY m.skill_key ORDER BY abs(p.rating-$2::int),p.id) AS n
+                   abs(p.rating-CASE WHEN m.skill_key=$8 THEN $9::int ELSE $2::int END) AS distance,
+                   CASE WHEN $3::jsonb ? m.skill_key THEN 0 ELSE 1 END AS priority
             FROM problem_skills m JOIN practice_skills k USING (skill_key)
             JOIN practice_pool(1,$5::date,practice_topics(),
-                               $2::int-$6::int,$2::int+$6::int) p USING (contest_id,problem_index)
+                               $2::int-$11::int,$2::int+$11::int) p USING (contest_id,problem_index)
             WHERE ($3::jsonb ? m.skill_key OR $4::jsonb ? k.topic)
+              AND CASE WHEN m.skill_key=$8 THEN p.rating<=$10::int
+                       ELSE abs(p.rating-$2::int)<=$6::int END
               AND p.id<>$1 AND NOT p.tried AND NOT p.repeated
               AND NOT (p.tags && ARRAY['interactive','communication'])
               AND coalesce(m.practice_requirement,m.rationale) IS NOT NULL
               AND p.id NOT IN (SELECT value::bigint FROM jsonb_array_elements_text($7::jsonb))
+        ), pool AS (
+            SELECT *,row_number() OVER (PARTITION BY skill_key ORDER BY distance,id) AS n FROM eligible
         ), shortlist AS (
             SELECT * FROM pool WHERE n<=4 ORDER BY priority,n,distance,skill_key LIMIT 24
         )
@@ -322,7 +340,8 @@ JsonValue reviewOptions(Database &db, std::int64_t problem, const JsonValue &ski
             'requirement',practice_requirement,'mistake',common_mistake))
             ORDER BY priority,n,distance,skill_key),'[]'::jsonb) FROM shortlist
     )", problem, target, encodeJson(skills), encodeJson(topics), period, practice::standardWindow,
-        encodeJson(reserved));
+        encodeJson(reserved), supportSkill, aim, ceiling,
+        supportSkill.empty() ? practice::standardWindow : practice::maxRatingWindow);
 }
 
 }  // namespace planning

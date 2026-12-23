@@ -1,9 +1,31 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { call, usePolling } from "./api";
-import type { ReviewLocation, ReviewState } from "./reviewState";
+import { nextReviewTime, type ReviewLocation, type ReviewState } from "./reviewState";
 import type { StatementInfo } from "./Statement";
 
 type PendingReview = { pending: true; attempt: string; state: "queued" | "running"; cloudStarted: boolean };
+
+function reviewPath(id: string, position: number, attempt?: string) {
+  const params = new URLSearchParams({ id, position: String(position) });
+  if (attempt) params.set("pendingAttempt", attempt);
+  return `/api/review?${params}`;
+}
+
+// A transport error does not tell us whether the server committed the write.
+// Recover the current state without replaying a potentially billable request.
+export async function writeReviewOnce(operation: () => Promise<ReviewState>, location: ReviewLocation) {
+  try {
+    return { saved: true, state: await operation(), error: "" };
+  } catch (failure) {
+    const error = (failure as Error).message;
+    try {
+      const state = await call<ReviewState>(reviewPath(location.id, location.position));
+      return { saved: false, state, error: error + "。已重新读取复盘，请核对当前状态和草稿。" };
+    } catch {
+      return { saved: false, state: null, error: error + "。暂时无法确认结果，请先刷新复盘，避免重复提交。" };
+    }
+  }
+}
 
 export function useReview({ id, position, expanded, revision }: ReviewLocation & {
   expanded: boolean; revision: string;
@@ -18,9 +40,7 @@ export function useReview({ id, position, expanded, revision }: ReviewLocation &
     if (writing.current) return;
     const request = ++sequence.current;
     try {
-      const params = new URLSearchParams({ id, position: String(position) });
-      if (attempt) params.set("pendingAttempt", attempt);
-      const state = await call<ReviewState | PendingReview>(`/api/review?${params}`);
+      const state = await call<ReviewState | PendingReview>(reviewPath(id, position, attempt));
       if (request !== sequence.current) return;
       if ("pending" in state) {
         setReview(previous => previous?.attempt === state.attempt
@@ -51,7 +71,7 @@ export function useReview({ id, position, expanded, revision }: ReviewLocation &
   usePolling(poll, 2300, pending && !busy, false);
   useEffect(() => {
     if (!expanded || pending || busy) return;
-    const next = Math.min(...(review?.history ?? []).map(entry => entry.reviewAfter ?? Infinity));
+    const next = nextReviewTime(review);
     if (!Number.isFinite(next)) return;
     const timer = window.setTimeout(() => void read(), Math.max(1000, next * 1000 - Date.now() + 1000));
     return () => window.clearTimeout(timer);
@@ -66,13 +86,11 @@ export function useReview({ id, position, expanded, revision }: ReviewLocation &
     setBusy(true);
     setError("");
     try {
-      const result = await operation();
+      const result = await writeReviewOnce(operation, { id, position });
       if (request !== sequence.current) return false;
-      setReview(result);
-      return true;
-    } catch (failure) {
-      if (request === sequence.current) setError((failure as Error).message);
-      return false;
+      if (result.state) setReview(result.state);
+      setError(result.error);
+      return result.saved;
     } finally {
       if (request === sequence.current) {
         writing.current = false;

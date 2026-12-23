@@ -1,5 +1,20 @@
 -- Only loaded into the disposable cluster created by Test-Backlog.ps1.
 BEGIN;
+-- Two distinct blocked problems are required to trigger recent skill practice.
+-- Catch catalog changes that make this impossible before rating filters even run.
+DO $$
+DECLARE missing text;
+BEGIN
+    SELECT string_agg(skill_key, ', ' ORDER BY skill_key) INTO missing
+    FROM practice_skills s WHERE (
+        SELECT count(*) FROM problem_skill_summary m
+        WHERE m.skills=jsonb_build_array(s.skill_key)
+    ) < 2;
+    IF missing IS NOT NULL THEN
+        RAISE EXCEPTION 'Fewer than two single-skill problems for %', missing;
+    END IF;
+END $$;
+
 INSERT INTO problems(contest_id,problem_index,title,rating,tags)
 SELECT 99999, i::text, 'Pool eligibility', 1200, ARRAY['math'] FROM generate_series(1,6) i;
 INSERT INTO submissions(cf_submission_id,profile_id,problem_id,submitted_at,programming_language,verdict)
@@ -42,8 +57,8 @@ VALUES (1,current_date,1200,now()-interval '1 hour',now()-interval '30 minutes')
 INSERT INTO practice_items(session_id,position,problem_id,recommended_rating,recommended_tags)
 SELECT 1,row_number() OVER (ORDER BY contest_id,problem_index),id,rating,tags
 FROM problems WHERE contest_id IN (474,90001);
-INSERT INTO problem_statement_cache(problem_id,sections)
-SELECT id,jsonb_build_object('description',repeat('Example. ',200)||'END OF STATEMENT',
+INSERT INTO problem_statement_cache(problem_id,catalog_title,sections)
+SELECT id,title,jsonb_build_object('description',repeat('Example. ',200)||'END OF STATEMENT',
     'input','1 <= n <= 100000','output','Index','examples','[]'::jsonb,'url','https://codeforces.com')
 FROM problems WHERE contest_id<>90001;
 INSERT INTO submissions(cf_submission_id,profile_id,problem_id,submitted_at,programming_language,verdict)

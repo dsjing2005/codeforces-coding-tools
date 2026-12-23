@@ -27,6 +27,11 @@ function simulateAC(sid, problemQuery) {
 const calls = [];
 const pageCalls = [];
 const mirrorCalls = [];
+const snapshotCalls = [];
+let blockB = false;
+let luoguReady = false;
+let renameDuringFetch = false;
+const changeB = fields => fixtureSql(`UPDATE problems SET ${fields} WHERE contest_id=90001 AND problem_index='B'`);
 let blocked = true;
 let reply;
 let finishReason = "stop";
@@ -34,6 +39,26 @@ let holdReply;
 const sync = syncFixture();
 const mock = createServer(async (req, res) => {
   if (req.url.startsWith("/api/")) return sync.respond(req, res);
+  if (req.url.startsWith("/cfdb/")) {
+    snapshotCalls.push(req.url);
+    assert.equal(req.headers.authorization, undefined);
+    assert.equal(req.headers.cookie, undefined);
+    const text = text => ({kind:"text", text});
+    const heading = label => ({kind:"heading", children:[text(label)]});
+    const section = (role, ...children) => ({kind:"section",attrs:{role},children});
+    const sample = (role,label,value) => section(role,heading(label),{kind:"code_block",text:value});
+    // Valid for B only. When A is requested both mirrors return the wrong problem.
+    return res.end(JSON.stringify({schema:2, contentKind:"statement", sourceKind:"html", assets:[],
+      diagnostics:[], problemCode:"90001B", contestId:"90001", index:"B", unrelated:"never-forward",
+      sourceUrl:"https://codeforces.com/contest/90001/problem/B", document:{kind:"document",children:[
+        {...heading("B. Unknown source"),attrs:{role:"title"}},
+        section("body",text("Compare two values.")),
+        section("input_specification",heading("Input"),text("n <= 10^5")),
+        section("output_specification",heading("Output"),text("YES or NO")),
+        section("samples",heading("Example"),section("sample",
+          sample("sample_input","Input","1\n\n2\n"),sample("sample_output","Output","YES\n"))),
+      ]}}));
+  }
   if (req.url.startsWith("/problem/CF")) {
     mirrorCalls.push(req.url);
     assert.equal(req.headers.authorization, undefined);
@@ -43,28 +68,39 @@ const mock = createServer(async (req, res) => {
       vjudge: {id: "90001C", link: "https://codeforces.com/problemset/problem/90001/C"},
       content: {name: "Unsolved", locale: "en", description: "a &lt; b", formatI: "n <= 10^{5}", formatO: "YES"},
       samples: [["1\n2", "YES"]] };
+    if (luoguReady && req.url === "/problem/CF90001B") {
+      problem.pid = "CF90001B";
+      problem.name = problem.content.name = "Unknown source";
+      problem.vjudge = {id:"90001B", link:"https://codeforces.com/problemset/problem/90001/B"};
+    }
     return res.end('<script id="lentille-context" type="application/json">' +
       JSON.stringify({data:{problem}, user:{name:"unrelated"}}) + '</script>');
   }
   if (req.url.startsWith("/problemset/problem/")) {
     pageCalls.push(req.url);
+    if (renameDuringFetch && req.url.includes("/90001/B")) changeB("title='Renamed'");
     res.setHeader("content-type", "text/html; charset=utf-8");
-    if (req.url.includes("/90001/A") && blocked) {
+    if ((req.url.includes("/90001/A") && blocked) || (req.url.includes("/90001/B") && blockB)) {
       res.writeHead(403);
       return res.end("<title>Just a moment...</title><script src='/cdn-cgi/challenge-platform/test'></script>");
     }
-    if (req.url.includes("/90001/C") && blocked) return res.end("<html>Page without statement</html>");
     const partial = req.url.includes("/90001/B");
+    // While blocked C receives a valid-looking statement for a different title.
+    const heading = req.url.includes("/90001/A") ? "A. First AC" : partial ? "B. Unknown source" :
+      blocked ? "C. Wrong title" : "C. Unsolved";
     await delay(100);
     return res.end(`<script>const broken = "<div class='problem-statement'>";</script>
-      <div class="problem-statement"><div class="header"><div class="title">Test</div></div>
+      <div class="problem-statement"><div class="header"><div class="title">${heading}</div></div>
       <div><p>Compare a<sub>i</sub> &lt; a<sub>j</sub>.</p></div>
       <div class="input-specification"><div class="section-title">Input</div>Two numbers</div>
       <div class="output-specification"><div class="section-title">Output</div>YES or NO</div>
       <div class="sample-tests">
       ${partial ? '<div class="input"><pre>orphan</pre></div>' : ""}
       <div class="input"><pre>1<br><br>2</pre></div>
-      <div class="output"><pre>YES</pre></div></div>
+      <div class="output"><pre>YES</pre></div>
+      ${partial ? `<div class="input"><pre>${"9".repeat(80000)}</pre></div>
+      <div class="output"><pre>do-not-pair</pre></div>
+      <div class="input"><pre>2 1</pre></div><div class="output"><pre>NO</pre></div>` : ""}</div>
       <div class="note"><div class="section-title">Note</div><p>1 &lt; 2</p>
       ${partial ? '<img src="diagram.png">' : ""}</div></div>`);
   }
@@ -207,6 +243,9 @@ try {
   assert.equal(denied.http, 403);
   assert.equal(denied.code, "challenge");
   assert.equal(denied.state, "unavailable");
+  assert.match(denied.message, /洛谷的题面未通过校验/);
+  assert.match(denied.message, /cfdb 快照的题面未通过校验/);
+  assert.doesNotMatch(JSON.stringify(denied), /never-forward|unrelated/);
   assert.equal(same.code, denied.code);
   assert.equal((await check(2)).cooling, true);
   assert.equal(pageCalls.length, 1);
@@ -216,6 +255,7 @@ try {
   assert.equal((await check(4)).code, "parse");
   assert.equal((await check(4)).state, "fallback");
   assert.deepEqual(mirrorCalls, ["/problem/CF90001A", "/problem/CF90001C"]);
+  assert.deepEqual(snapshotCalls, ["/cfdb/90001A"]);
   assert.equal(pageCalls.length, 3);
   assert.equal(calls.length, 0);
   const manualText = "Strict inequality\nInput\nTwo numbers\nOutput\nYES or NO";
@@ -329,6 +369,73 @@ try {
   assert.equal(restoredPage.perception.truth.statement.source, "luogu");
   assert.equal(mirrorCalls.length, 2);
   console.log("Statement checks, challenge handling, manual hint and recovery passed.");
+  fixtureSql("DELETE FROM problem_statement_cache WHERE problem_id=(SELECT id FROM problems WHERE contest_id=90001 AND problem_index='B')");
+  const inspectB = async () => (await api("review?id=1&position=3")).statementInfo;
+  const checkConcurrentRename = async () => {
+    renameDuringFetch = true;
+    try {
+      const conflict = await api("statement", {id:"1", position:3}, 409);
+      assert.match(conflict.error, /题库信息已更新/);
+      assert.equal((await inspectB()).state, "unchecked");
+    } finally {
+      renameDuringFetch = false;
+      changeB("title='Unknown source'");
+    }
+  };
+  await checkConcurrentRename();
+  assert.equal((await inspectB()).state, "unchecked");
+  blockB = true;
+  const beforeSnapshot = calls.length;
+  const [snapshot, sameSnapshot] = await Promise.all([check(3),check(3)]);
+  assert.equal(snapshot.state, "fallback");
+  assert.equal(snapshot.code, "challenge");
+  assert.equal(snapshot.source, "cfdb");
+  assert.match(snapshot.message, /洛谷的题面未通过校验/);
+  assert.doesNotMatch(snapshot.message, /cfdb|never-forward/);
+  assert.equal(sameSnapshot.source, "cfdb");
+  assert.equal(mirrorCalls.at(-1), "/problem/CF90001B");
+  assert.equal(calls.length, beforeSnapshot);
+  reply = {missing:"",hint:"注意大小关系。",question:"比较结果相等时输出什么？"};
+  const archivedHint = await hint("snapshot_hint_1", undefined, 3);
+  assert.equal(archivedHint.state, "done", archivedHint.error);
+  assert.equal(archivedHint.source, "cfdb");
+  assert.equal(calls.at(-1).input.statement.input, "n <= 10^5");
+  const archivedReview = await review(3, {status:"insufficient"}, "insufficient");
+  assert.equal(archivedReview.perception.truth.statement.source, "cfdb");
+  assert.deepEqual(calls.at(-1).input.truth.statement.examples, [{input:"1\n\n2",output:"YES"}]);
+  assert.doesNotMatch(calls.at(-1).material, /never-forward/);
+  assert.deepEqual(snapshotCalls, ["/cfdb/90001A","/cfdb/90001B"]);
+  const expireB = () => fixtureSql(`UPDATE problem_statement_failures SET retry_after=now()-interval '1 second'
+    WHERE problem_id=(SELECT id FROM problems WHERE contest_id=90001 AND problem_index='B')`);
+  changeB("title='Renamed'");
+  assert.equal((await inspectB()).state, "unchecked");
+  changeB("title='Unknown source', tags=ARRAY['interactive']");
+  assert.equal((await check(3)).state, "unavailable");
+  changeB("tags=ARRAY['math']");
+  assert.equal((await inspectB()).source, "cfdb");
+  const beforeRetry = mirrorCalls.length;
+  expireB();
+  assert.equal((await check(3)).source, "cfdb");
+  assert.equal(mirrorCalls.length, beforeRetry + 1);
+  luoguReady = true;
+  expireB();
+  await checkConcurrentRename();
+  assert.equal((await inspectB()).source, "cfdb");
+  const upgraded = await check(3);
+  assert.equal(upgraded.source, "luogu");
+  assert.doesNotMatch(upgraded.message, /洛谷|cfdb/);
+  assert.equal(mirrorCalls.length, beforeRetry + 3);
+  assert.equal(snapshotCalls.length, 2);
+  blockB = false;
+  expireB();
+  assert.equal((await check(3)).state, "fetched");
+  changeB("title='Renamed'");
+  assert.equal((await inspectB()).state, "unchecked");
+  changeB("title='Unknown source'");
+  const afterSnapshot = await api("review?id=1&position=3");
+  assert.equal(afterSnapshot.statementInfo.state, "cached");
+  assert.equal(afterSnapshot.perception.truth.statement.source, "cfdb");
+  console.log("Catalog renames, shared cache and cfdb to Luogu to official recovery passed.");
   const refs = ["R1", "C1", "C2", "C3", "AC1", "AC2"];
   const invalid = await review(1, { evidenceRefs: [...refs, "C999"] }, "failed");
   assert.equal(invalid.focus, null);
@@ -466,13 +573,26 @@ try {
     expected:{attempt:stopped.attempt, focus:{run:focus.run, revision:focus.revision}} }, 409);
   await api("review/focus", { ...focus, dismiss: true }, 409);
   assert.equal((await api("records?type=reviews&status=followup&page=1")).entries.length, 0);
+  // Re-diagnose the skipped 1300 exercise while the group target has risen.
+  // Only its own skill inherits the ceiling. Other skills still use the group window.
+  fixtureSql(`UPDATE profiles SET rating=1500 WHERE id=1;
+    INSERT INTO problems(contest_id,problem_index,title,rating,tags)
+      VALUES (95000,'A','Harder option',1500,ARRAY['binary search']);
+    INSERT INTO problem_skills(contest_id,problem_index,skill_key,rationale)
+      VALUES (95000,'A','binary_search_boundary_update','too hard for retry'),
+             (95000,'A','binary_search_first_true','normal range')`);
   const followup = await review(1, { evidenceRefs: ["R1"], skillEvidenceRefs: ["R1"] },
                                 "diagnosis", undefined, group.id);
+  const rechecked = calls.at(-1).input.variantOptions;
+  assert.ok(rechecked.some(v => v.skillKey === decision.skillKey && v.mistake === "fixture-706"));
+  assert.ok(!rechecked.some(v => v.rationale === "too hard for retry"));
+  assert.ok(rechecked.some(v => v.rationale === "normal range"));
+  fixtureSql("UPDATE profiles SET rating=1200 WHERE id=1; UPDATE problems SET in_catalog=false WHERE contest_id=95000");
   const assignment = calls.at(-1).input.practiceContext.assignment;
   assert.equal(assignment.originPractice, decision.practice);
   assert.equal(assignment.task, detail.task);
   assert.equal(assignment.outcome, "skipped");
-  assert.ok(calls.at(-1).input.variantOptions.every(v => !v.requirement.includes("空前缀")));
+  assert.ok(rechecked.every(v => !v.requirement?.includes("空前缀")));
   const next = followup.history.find(h => String(h.runId) === followup.focus.run).preview;
   assert.equal(next.contest, 706);
   assert.equal(next.feedback.aim, 1200);
@@ -487,10 +607,19 @@ try {
   const finish = id => api("practice/action", { id, action: "end" });
   const acceptFirst = sid => simulateAC(sid, `SELECT problem_id FROM practice_items i JOIN practice_sessions s
     ON s.id=i.session_id WHERE s.profile_id=1 AND s.ended_at IS NULL AND i.position=1`);
+  const unrelated = await review(4, {topic: "geometry", issueKey: "other", skillKey: "",
+    skillReason: "", skillEvidenceRefs: [], evidenceRefs: ["R1"]});
   const beforeSpacing = calls.length;
   acceptFirst(6002);
   await finish(second.id);
-  assert.equal((await activeRound()).schedule, "spacing");
+  const waitingRound = await activeRound();
+  assert.equal(waitingRound.schedule, "spacing");
+  const sibling = await api("review?id=1&position=4");
+  assert.ok(sibling.history.some(entry => entry.schedule === "ready"));
+  assert.ok(!sibling.history.some(entry => entry.schedule === "spacing"));
+  assert.equal(sibling.queueReviewAfter, waitingRound.reviewAfter);
+  await api("review/focus", { id:"1",position:4,run:unrelated.focus.run,
+    revision:unrelated.focus.revision,dismiss:true });
   const gap = await api("practice", {});
   assert.ok(gap.items.every(item => item.contest !== 1878 && item.contest !== 1850));
   acceptFirst(6003);
@@ -517,6 +646,17 @@ try {
   const complete = await activeRound();
   assert.equal(complete.roundAccepted, 2);
   assert.equal(complete.schedule, "complete");
+  // The older exercise was solved after the newer one was skipped.
+  fixtureSql(`UPDATE submissions SET verdict='WRONG_ANSWER' WHERE cf_submission_id=6004;
+    UPDATE practice_items SET skipped_at=clock_timestamp() WHERE session_id=${finalGroup.id} AND position=1;
+    UPDATE submissions SET submitted_at=clock_timestamp() WHERE cf_submission_id=6002`);
+  const late = await activeRound();
+  assert.equal(late.roundAccepted, 1);
+  assert.equal(late.schedule, "spacing");
+  assert.equal(late.preview, undefined);
+  fixtureSql(`UPDATE submissions SET verdict='OK' WHERE cf_submission_id=6004;
+    UPDATE practice_items SET skipped_at=NULL WHERE session_id=${finalGroup.id} AND position=1`);
+  assert.equal((await activeRound()).schedule, "complete");
   assert.equal(calls.length, beforeSpacing);
   console.log("Stale candidate, spacing, difficulty progression and completion checks passed.");
 
@@ -544,7 +684,13 @@ try {
   assert.equal(calls.at(-1).input.truth.submissions.adjacentDiffs.length, 0);
   assert.equal((await review(3, { status: "insufficient" }, "insufficient")).focus, null);
   assert.equal(calls.at(-1).input.truth.submissions.firstAcceptedSource, undefined);
-  assert.deepEqual(calls.at(-1).input.truth.statement.examples, [{input:"1\n\n2", output:"YES"}]);
+  const sentStatement = calls.at(-1).input.truth.statement;
+  assert.deepEqual(sentStatement.examples, [{input:"1\n\n2", output:"YES"}, {sampleNumber:3,input:"2 1",output:"NO"}]);
+  assert.equal(sentStatement.omittedExamples, 1);
+  assert.equal(sentStatement.truncated, true);
+  assert.doesNotMatch(calls.at(-1).material, /do-not-pair|9{100}/);
+  assert.match(calls.at(-1).system, /sampleNumber/);
+  assert.deepEqual((await api("review?id=1&position=3")).perception.truth.statement, sentStatement);
   assert.match(calls.at(-1).input.missing.join(" "), /图片.*样例/);
   const topicOnly = { skillKey: "", skillReason: "", skillEvidenceRefs: [], evidenceRefs: ["R1"] };
   const quoted = await review(4, { ...topicOnly, topic: "", issueKey: "none", evidenceRefs: ["L1"],
@@ -578,6 +724,20 @@ try {
   assert.equal(await entryFor("question"), undefined);
   assert.equal((await entryFor("notes")).note, "新的做题思路");
   await api("review", {id:"1",position:4,action:"answer",text:"旧追问的回答"}, 409);
+  // Even with a historical review, a newly saved note can drive local practice.
+  await finish(finalGroup.id);
+  fixtureSql(`INSERT INTO problems(contest_id,problem_index,title,rating,tags)
+      VALUES (95001,'A','Stack option',1200,ARRAY['data structures']);
+    INSERT INTO problem_skills(contest_id,problem_index,skill_key,rationale)
+      VALUES (95001,'A','data_structures_monotonic_stack','fresh note');
+    UPDATE problems SET in_catalog=false WHERE contest_id=1850`);
+  await changeNote("不是卡在贪心，而是卡在单调栈");
+  const noteGroup = await api("practice", {});
+  assert.equal(noteGroup.items[0].contest, 95001);
+  assert.equal(noteGroup.items[0].focusSkill, "data_structures_monotonic_stack");
+  assert.equal(noteGroup.recommendation.origin, undefined);
+  await finish(noteGroup.id);
+  fixtureSql("UPDATE problems SET in_catalog=true WHERE contest_id=1850");
   assert.equal(calls.length, beforeEdit);
 
   const addGeometry = contest => fixtureSql(`INSERT INTO problems(contest_id,problem_index,title,rating,tags)
@@ -645,14 +805,40 @@ try {
   assert.equal(truncated.perceptionModel.source, "deepseek");
   assert.equal(truncated.previousDiagnosis.topic, options.at(-1).topic);
   finishReason = "stop";
-  const local = await review(1, {});
+  fixtureSql(`UPDATE problem_statement_cache SET sections=jsonb_set(sections,'{description}',
+    to_jsonb(repeat('Long description. ',400)||'END OF STATEMENT'))
+    WHERE problem_id=(SELECT id FROM problems WHERE contest_id=474 AND problem_index='B')`);
+  const local = await review(1, {}, "diagnosis", undefined, "1", manualText);
   assert.equal(calls.at(-1).model, "qwen-feedback");
   assert.equal(calls.at(-1).input.variantOptions, undefined);
+  assert.deepEqual(local.perception.truth.statement.truncatedFields, ["description"]);
+  assert.match(local.perception.truth.statement.description, /中间内容已省略.*END OF STATEMENT$/s);
+  assert.equal(calls.at(-1).input.userReport.knownStatement, manualText);
   assert.equal(local.focus.source, "automatic");
   await review(3, { status: "insufficient" }, "insufficient", undefined, "1", manualText);
   assert.equal(calls.at(-1).input.userReport.knownStatement, manualText);
   console.log("Automatic review and scheduling checks passed.");
   await sync.verify(api, review, calls, manualText, fixtureSql);
+  // Isolate a 13-problem history from the other fixtures. An unresolved
+  // pre-AC verdict cannot displace a settled sample at the 12-problem cutoff.
+  fixtureSql(`UPDATE profiles SET rating=3200 WHERE id=1;
+    INSERT INTO problems(contest_id,problem_index,title,rating,tags)
+      SELECT 96000+i,'A','Sample '||i,3200,ARRAY['math'] FROM generate_series(1,21) i;
+    INSERT INTO submissions(cf_submission_id,profile_id,problem_id,submitted_at,programming_language,verdict)
+      SELECT 2000000+i*10+j,1,p.id,now()-(20-i)*interval '1 minute','C++',
+        CASE WHEN i=13 AND j=1 THEN 'TESTING' WHEN i=13 OR i<=9 THEN 'OK' ELSE 'WRONG_ANSWER' END
+      FROM generate_series(1,13) i JOIN problems p ON p.contest_id=96000+i
+      CROSS JOIN LATERAL generate_series(1,CASE i WHEN 13 THEN 2 WHEN 10 THEN 3 ELSE 1 END) j`);
+  const sample = async expected => {
+    const group = await api("practice", {});
+    const {sample, easy, blocked} = group.recommendation;
+    assert.deepEqual([sample, easy, blocked, group.target], expected);
+    await finish(group.id);
+  };
+  await sample([12, 9, 1, 3300]);
+  fixtureSql("UPDATE submissions SET verdict='WRONG_ANSWER' WHERE cf_submission_id=2000131");
+  await sample([12, 8, 1, 3200]);
+  console.log("Difficulty sample boundary and delayed verdict checks passed.");
   fixtureSql(`DO $$ BEGIN
     IF EXISTS (SELECT 1 FROM practice_reviews WHERE pending_statement IS NOT NULL) THEN
       RAISE EXCEPTION 'Completed review retained pending statement';

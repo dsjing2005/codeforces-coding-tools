@@ -87,7 +87,7 @@ JsonValue AnalysisRunner::assist(std::int64_t session, int position, const JsonV
     const auto id = transact(db_, [&](Database &tx) -> std::int64_t {
         tx.execSqlSync("SELECT id FROM profiles WHERE id=1 FOR UPDATE");
         item = queryJson(tx,R"(
-            SELECT jsonb_build_object('problem',p.id,'contest',p.contest_id,'idx',p.problem_index,
+            SELECT jsonb_build_object('problem',p.id,
                 'interactive',p.tags && ARRAY['interactive','communication'])
             FROM practice_items i JOIN practice_sessions s ON s.id=i.session_id JOIN problems p ON p.id=i.problem_id
             WHERE i.session_id=$1 AND i.position=$2::integer AND s.profile_id=1
@@ -152,13 +152,14 @@ void AnalysisRunner::runAssist(std::int64_t run, const JsonValue &item, const Js
         if (input.isMember("manual")) {
             sections = input["manual"];
         } else {
-            auto fetched = statements_.load(item["problem"].asInt64(),item["contest"].asInt64(),item["idx"].asString());
+            auto fetched = statements_.load(item["problem"].asInt64());
             if (fetched.sections.isNull()) {
                 metrics["statementIssue"] = fetched.info;
                 throw ApiError(422, fetched.info["message"].asString() + "本次未调用模型。");
             }
             if (fetched.info["state"] == "fallback")
-                db_.execSqlSync("UPDATE practice_assist_runs SET source='luogu' WHERE id=$1 AND state='running'",run);
+                db_.execSqlSync("UPDATE practice_assist_runs SET source=$2 WHERE id=$1 AND state='running'",
+                                run, fetched.sections["source"].asString());
             sections = std::move(fetched.sections);
         }
         const auto level = input["level"].asInt();

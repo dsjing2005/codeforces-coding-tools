@@ -13,6 +13,7 @@ add_library(review_logic STATIC
     backend/model_message.cpp
     backend/review_citations.cpp
     backend/review_protocol.cpp
+    backend/review_statement.cpp
     backend/review_variants.cpp
     backend/submission_evidence.cpp
 )
@@ -27,6 +28,7 @@ endif()
 add_library(recommend_logic STATIC
     backend/recommend.cpp
     backend/focus_plan.cpp
+    backend/reflection.cpp
 )
 target_include_directories(recommend_logic PUBLIC backend)
 if(MSVC)
@@ -43,13 +45,14 @@ add_executable(cf_guide
     backend/review_model.cpp
     backend/local_model_process.cpp
     backend/problem_statement.cpp
-    backend/luogu.cpp
+    backend/statement_mirrors.cpp
+    backend/statement_sources.cpp
+    backend/cfdb_statement.cpp
     backend/statement_service.cpp
     backend/source_auth.cpp
     backend/practice.cpp
     backend/practice_progress.cpp
     backend/planning.cpp
-    backend/reflection.cpp
     backend/codeforces_client.cpp
     backend/submission_import.cpp
     backend/submission_store.cpp
@@ -71,8 +74,10 @@ if(BUILD_TESTING)
     add_test(NAME review_protocol COMMAND review_tests)
     add_executable(recommend_tests EXCLUDE_FROM_ALL tests/recommend_test.cpp)
     target_link_libraries(recommend_tests PRIVATE recommend_logic)
+    target_compile_options(recommend_tests PRIVATE /utf-8 /W4)
     add_test(NAME recommendation_rules COMMAND recommend_tests)
-    add_executable(statement_tests EXCLUDE_FROM_ALL tests/statement_test.cpp backend/problem_statement.cpp backend/luogu.cpp)
+    add_executable(statement_tests EXCLUDE_FROM_ALL tests/statement_test.cpp backend/problem_statement.cpp
+        backend/statement_mirrors.cpp backend/statement_sources.cpp backend/cfdb_statement.cpp)
     target_include_directories(statement_tests PRIVATE backend)
     target_link_libraries(statement_tests PRIVATE Drogon::Drogon winhttp)
     target_compile_definitions(statement_tests PRIVATE NOMINMAX)

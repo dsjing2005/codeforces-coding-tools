@@ -319,7 +319,7 @@ void AnalysisRunner::analyze(std::int64_t session, int position, std::int64_t at
         auto item = review::itemContext(db_, session, position);
         item["statement"] = claimed[0]["pending_statement"].as<std::string>();
         const auto problem = item["problemId"].asInt64();
-        const auto statement = statements_.load(problem, item["contest"].asInt64(), item["index"].asString());
+        const auto statement = statements_.load(problem);
         auto material = review::gather(db_, session, position, item, statement.sections, cloud);
         const auto prompt = review::makePrompt(material);
         const auto response = cloud ? cloudModel_.complete(model, prompt, [&] {

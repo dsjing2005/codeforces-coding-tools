@@ -5,7 +5,8 @@
 #include "practice.h"
 #include "practice_progress.h"
 #include "statement_service.h"
-#include "luogu.h"
+#include "problem_statement.h"
+#include "statement_mirrors.h"
 #include "sync.h"
 #include "codeforces_client.h"
 #include "cf_handle.h"
@@ -121,22 +122,32 @@ int main(int argc, char **argv) {
         auto &app = drogon::app();
         CodeforcesClient codeforces(app.getLoop(), origin);
         SyncRunner sync(*database, codeforces);
-        StatementService::Mirror mirror;
+        std::vector<StatementMirror> mirrors;
+        const bool localFixture = std::regex_match(origin, std::regex(R"(http://127\.0\.0\.1:[0-9]{1,5})"));
         if (origin == "https://codeforces.com") {
-            char setting[8]{};
-            if (GetEnvironmentVariableA("CF_LUOGU_FALLBACK", setting, sizeof(setting)) != 1 || setting[0] != '0')
-                mirror = fetchLuoguPage;
-        } else if (std::regex_match(origin, std::regex(R"(http://127\.0\.0\.1:[0-9]{1,5})"))) {
-            // Local fixtures must never cause a request to an external site.
-            mirror = [&](const std::string &key) {
-                const auto [result, response] = codeforces.fetchStatementPage("/problem/CF" + key);
-                return result == drogon::ReqResult::Ok && response && response->statusCode() == drogon::k200OK
-                    ? std::string(response->body()) : std::string{};
+            const auto enabled = [](const char *name) {
+                char setting[8]{};
+                return GetEnvironmentVariableA(name, setting, sizeof(setting)) != 1 || setting[0] != '0';
             };
+            if (enabled("CF_LUOGU_FALLBACK"))
+                mirrors.push_back({"luogu", fetchLuoguPage, parseLuoguStatement});
+            if (enabled("CF_CFDB_FALLBACK"))
+                mirrors.push_back({"cfdb", fetchCfdbDocument, parseCfdbStatement});
+        } else if (localFixture) {
+            // Local fixtures must never cause a request to an external site.
+            const auto fixture = [&codeforces](const std::string &prefix) {
+                return [&codeforces, prefix](const std::string &key) {
+                    const auto [result, response] = codeforces.fetchStatementPage(prefix + key);
+                    if (result != drogon::ReqResult::Ok || !response) return MirrorResponse{};
+                    return MirrorResponse{std::string(response->body()), static_cast<int>(response->statusCode())};
+                };
+            };
+            mirrors.push_back({"luogu", fixture("/problem/CF"), parseLuoguStatement});
+            mirrors.push_back({"cfdb", fixture("/cfdb/"), parseCfdbStatement});
         }
         StatementService statements(*database, [&](const std::string &path) {
             return codeforces.fetchStatementPage(path);
-        }, std::move(mirror));
+        }, std::move(mirrors));
         AnalysisRunner analysis(*database, statements, app.getLoop(), modelPort);
         trantor::ConcurrentTaskQueue work(2, "cf-http");
         trantor::ConcurrentTaskQueue statementWork(2, "cf-statement");
@@ -324,7 +335,8 @@ int main(int argc, char **argv) {
         app.registerBeginningAdvice([&] {
             sync.recover();
             analysis.recover();
-            app.getLoop()->runEvery(60.0, [&] { sync.request("", false); });
+            // The loopback fixture drives each sync explicitly and verifies every page request.
+            if (!localFixture) app.getLoop()->runEvery(60.0, [&] { sync.request("", false); });
         });
         app.setDocumentRoot(argv[3]).setThreadNum(2).setClientMaxBodySize(64 * 1024)
             .addListener("127.0.0.1", static_cast<uint16_t>(port)).run();

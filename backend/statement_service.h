@@ -1,7 +1,6 @@
 #pragma once
 
-#include "common.h"
-#include <functional>
+#include "statement_sources.h"
 #include <map>
 #include <mutex>
 
@@ -15,18 +14,25 @@ struct StatementResult {
 class StatementService {
 public:
     using Fetch = std::function<std::pair<drogon::ReqResult, drogon::HttpResponsePtr>(const std::string &)>;
-    using Mirror = std::function<std::string(const std::string &)>;
-    StatementService(Database &db, Fetch fetch, Mirror mirror)
-        : db_(db), fetch_(std::move(fetch)), mirror_(std::move(mirror)) {}
+    StatementService(Database &db, Fetch fetch, std::vector<StatementMirror> mirrors)
+        : db_(db), fetch_(std::move(fetch)), mirrors_(std::move(mirrors)) {}
     JsonValue inspect(std::int64_t problem);
-    StatementResult load(std::int64_t problem, std::int64_t contest, const std::string &index);
+    StatementResult load(std::int64_t problem);
     JsonValue check(std::int64_t session, int position);
 
 private:
-    StatementResult readOrFetch(std::int64_t problem, std::int64_t contest, const std::string &index);
+    struct Snapshot {
+        std::int64_t contest;
+        std::string index;
+        std::string title;
+        bool allowMirrors;
+        StatementResult result;
+    };
+    Snapshot snapshot(std::int64_t problem, bool withText);
+    StatementResult readOrFetch(std::int64_t problem);
     Database &db_;
     Fetch fetch_;
-    Mirror mirror_;
+    std::vector<StatementMirror> mirrors_;
     std::mutex mutex_;
     std::map<std::int64_t, std::shared_future<StatementResult>> pending_;
 };

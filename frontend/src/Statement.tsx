@@ -1,7 +1,17 @@
 import { useEffect, useState } from "react";
 
+const mirrorNames = { luogu: "洛谷", cfdb: "cfdb 快照" };
+export type StatementMirror = keyof typeof mirrorNames;
+
+export function statementOrigin(source?: string | null) {
+  if (source === "cfdb") return "cfdb 英文题面快照";
+  if (source === "luogu") return "洛谷转载英文题面";
+  return source === "manual" ? "手动题面" : "官方题面";
+}
+
 export type StatementInfo = {
   state: "unchecked" | "cached" | "fetched" | "unavailable" | "fallback";
+  source?: StatementMirror; mirrors?: StatementMirror[];
   code?: string; message?: string; retryAt?: number;
   missingImage?: boolean; incomplete?: boolean;
 };
@@ -26,9 +36,14 @@ export function StatementStatus({ info, busy, onCheck }: {
   if (gaps) return <p role="status" className="notice">官方题面文字已缓存，但{gaps}。可在下方补充图中条件或样例。</p>;
   if (info.state === "cached" || info.state === "fetched")
     return <p className="statement-ready">官方题面已缓存，下次分析可直接使用。</p>;
+  const mirrors = info.mirrors?.map(key => mirrorNames[key]).join("、");
   return <div className="statement-status">
-    {info.state === "fallback" && <p className="statement-ready">已缓存洛谷转载的英文题面，可以直接分析。</p>}
-    <p role="status">{info.message || "分析时优先读取 Codeforces，失败后会用公开题号查询洛谷。"}
+    {info.state === "fallback" && <p className="statement-ready">{info.source === "cfdb"
+      ? "已缓存 cfdb 英文题面快照，可以直接分析。快照可能与最新官方题面有差异。"
+      : "已缓存洛谷转载的英文题面，可以直接分析。"}</p>}
+    <p role="status">{info.message || (mirrors
+      ? `优先读取 Codeforces，失败后会用公开题号依次查询${mirrors}。`
+      : "分析时会读取 Codeforces 官方题面。")}
       {waiting && ` ${new Date(readyAt).toLocaleTimeString("zh-CN")} 后可重试官方题面。`}</p>
     <div className="action-inline">
       <button type="button" className="button small subtle" disabled={busy || waiting || checking}

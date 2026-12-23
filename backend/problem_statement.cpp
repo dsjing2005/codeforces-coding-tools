@@ -125,6 +125,15 @@ std::optional<Block> findBlock(std::string_view html, std::string_view name, std
     return {};
 }
 
+std::optional<Block> uniqueDiv(std::string_view html, std::string_view css) {
+    const auto block = findBlock(html, "div", css);
+    // Search inside the first match too. An embedded second statement or
+    // header would otherwise be merged into the description.
+    if (!block || findBlock(block->contents, "div", css) || findBlock(html, "div", css, block->end))
+        return {};
+    return block;
+}
+
 void appendUtf8(std::string &text, unsigned value) {
     if (value < 0x80) {
         text += static_cast<char>(value);
@@ -209,14 +218,16 @@ std::string sectionText(std::string_view html) {
 
 }  // namespace
 
-JsonValue parseProblemStatement(std::string_view html) {
-    const auto outer = findBlock(html, "div", "problem-statement");
+JsonValue parseProblemStatement(std::string_view html, const std::string &expectedHeading) {
+    const auto outer = uniqueDiv(html, "problem-statement");
     if (!outer) return {};
     const auto statement = outer->contents;
-    const auto header = findBlock(statement, "div", "header");
+    const auto header = uniqueDiv(statement, "header");
     const auto input = findBlock(statement, "div", "input-specification");
     const auto output = findBlock(statement, "div", "output-specification");
     if (!header || !input || !output || header->end > input->start || input->end > output->start) return {};
+    const auto title = uniqueDiv(header->contents, "title");
+    if (!title || expectedHeading.empty() || textContent(title->contents) != expectedHeading) return {};
 
     JsonValue sections(Json::objectValue);
     for (const auto *key : {"time-limit","memory-limit"}) {

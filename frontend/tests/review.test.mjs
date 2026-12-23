@@ -7,7 +7,38 @@ const { ReviewSources, SourceCode } = await load("/src/ReviewSources.tsx");
 const { ReviewDecision } = await load("/src/ReviewDecision.tsx");
 const { evidenceChanges, ReviewEvidence, ReviewSupplement } = await load("/src/ReviewEvidence.tsx");
 const { draftValues } = await load("/src/useReviewDraft.ts");
-const { reviewQueueChanged } = await load("/src/reviewState.ts");
+const { reviewQueueChanged, nextReviewTime } = await load("/src/reviewState.ts");
+const { writeReviewOnce } = await load("/src/useReview.ts");
+
+test("an unrelated spacing deadline refreshes a ready preview without a sibling panel", () => {
+  const review = {history: [{schedule: "ready", preview: {next: true}}], queueReviewAfter: 120};
+  assert.equal(nextReviewTime(review), 120);
+  assert.equal(nextReviewTime({...review, history: [{schedule: "spacing", reviewAfter: 95}]}), 95);
+  assert.equal(nextReviewTime({...review, queueReviewAfter: null}), Infinity);
+});
+
+test("a lost review response triggers one full read, preserves drafts and never retries the write", async t => {
+  const location = {id: "17", position: 2};
+  const queued = {state: "queued", attempt: "4", history: []};
+  const fetch = t.mock.method(globalThis, "fetch", async () => Response.json(queued));
+  const post = t.mock.fn(async () => { throw new TypeError("disconnected"); });
+  const recovered = await writeReviewOnce(post, location);
+  assert.equal(recovered.saved, false);
+  assert.deepEqual(recovered.state, queued);
+  assert.equal(post.mock.callCount(), 1);
+  assert.equal(fetch.mock.callCount(), 1);
+  const [url, options] = fetch.mock.calls[0].arguments;
+  assert.equal(url, "/api/review?id=17&position=2");
+  assert.equal(options.method ?? "GET", "GET");
+  assert.equal(options.body, undefined);
+  fetch.mock.mockImplementation(async () => { throw new TypeError("offline"); });
+  const lost = await writeReviewOnce(post, location);
+  assert.equal(lost.state, null);
+  assert.match(lost.error, /先刷新复盘/);
+  assert.equal(post.mock.callCount(), 2);
+  assert.equal((await writeReviewOnce(async () => queued, location)).saved, true);
+  assert.equal(fetch.mock.callCount(), 2);
+});
 
 test("sibling reviews refresh on queue changes without bouncing preview updates", () => {
   const review = {state: "diagnosis", attempt: "7", reflection: "边界", history: [],
@@ -20,6 +51,25 @@ test("sibling reviews refresh on queue changes without bouncing preview updates"
   assert.equal(reviewQueueChanged(review, {...review, focus: {...review.focus, state: "dismissed"}}), true);
   assert.equal(reviewQueueChanged(review, {...review, reflection: "初始化"}), true);
   assert.equal(reviewQueueChanged(review, {...review, history: [{preview: null, previewIssue: "claimed"}]}), false);
+});
+
+test("a recovered official page replaces the snapshot only for future analyses", () => {
+  const previous = {truth:{statement:{source:"cfdb"},submissions:{}}};
+  const review = {perception:previous, statementInfo:{state:"fallback",source:"cfdb"}};
+  assert.deepEqual(evidenceChanges(review), []);
+  assert.deepEqual(evidenceChanges({...review,statementInfo:{state:"fallback",source:"luogu"}}), ["已获取洛谷转载英文题面"]);
+  assert.deepEqual(evidenceChanges({...review,statementInfo:{state:"cached"}}), ["已获取官方题面"]);
+  assert.equal(previous.truth.statement.source, "cfdb");
+});
+
+test("invalidated statement caches remain historical and allow a supplement", () => {
+  for (const state of ["unchecked", "unavailable"]) {
+    const review = {perception:{truth:{statement:{source:"cfdb"},submissions:{}}}, statement:"",
+      statementInfo:{state}};
+    assert.deepEqual(evidenceChanges(review), ["上次使用的题面（cfdb 英文题面快照）当前不可用"]);
+    assert.match(render(ReviewSupplement, {review, disabled:false}), /补充题面/);
+    assert.deepEqual(evidenceChanges({...review,perception:{truth:{statement:null,submissions:{}}}}), []);
+  }
 });
 
 test("source recovery and new verdicts do not modify old review materials", () => {
@@ -106,7 +156,7 @@ test("previous materials retain their model, statement origin, and answers", () 
     id: "7", position: 1, previous: true, model: {source: "deepseek", name: "deepseek-flash"},
     perception: {
       truth: {
-        tags: [], statement: {source: "luogu", description: "a < b", examples: []},
+        tags: [], statement: {source: "luogu", description: "a < b", truncated:true, examples: []},
         submissions: {total: 0, withSource: 0, timeline: [], adjacentDiffs: []},
       },
       userReport: {reflection: "test", answers: [{question:"哪一步？", answer:"l < r"}]},
@@ -115,9 +165,31 @@ test("previous materials retain their model, statement origin, and answers", () 
   });
   assert.match(html, /上次分析材料 · 云端 DeepSeek/);
   assert.match(html, /洛谷转载英文题面/);
+  assert.match(html, /历史记录未标明省略位置/);
   assert.match(html, /哪一步？/);
   assert.match(html, /l &lt; r/);
   assert.doesNotMatch(html, /官方题面缓存/);
+});
+
+test("review excerpts identify omitted pairs and preserve the sample number", () => {
+  const perception = {
+    truth: {
+      tags: [], statement: {url:"https://codeforces.com", description:"Compare", input:"constraints",
+        output:"YES", truncated:true, truncatedFields:["input"], omittedExamples:2,
+        examples:[{input:"1 2", output:"YES", sampleNumber:3}]},
+      submissions: {total:0, withSource:0, timeline:[], adjacentDiffs:[]},
+    },
+    userReport: {reflection:"", knownStatement:""}, missing:[],
+  };
+  const html = render(Materials, {id:"1", position:1, perception});
+  assert.match(html, /输入（节选）/);
+  assert.match(html, /省略了 2 组样例/);
+  assert.match(html, /样例 3/);
+  assert.doesNotMatch(html, /样例 1|输出（节选）|历史记录未标明省略位置/);
+  const review = {perception, statement:"", statementInfo:{state:"cached"}};
+  assert.match(render(ReviewSupplement, {review, disabled:false}), /补充被省略的约束或样例/);
+  perception.truth.statement.truncated = false;
+  assert.equal(render(ReviewSupplement, {review, disabled:false}), "");
 });
 
 test("first submission and first AC stay distinguishable with a diff", () => {
