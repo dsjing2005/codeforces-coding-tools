@@ -1,23 +1,16 @@
+import { useReducer } from "react";
 import { problemUrl, useSnapshot } from "./api";
 import { Assist } from "./Assist";
-import { PracticeFeedback } from "./PracticeFeedback";
-import { Review, type ModelSelection, type ReviewBack } from "./Review";
-import { elapsedAt, topicLabels as labels, type Dashboard, type Scope, type Session, type SyncState } from "./useDashboard";
+import { PracticeFeedback, VariantAdvice } from "./PracticeFeedback";
+import type { ModelSelection } from "./model";
+import { Review, type ReviewBack } from "./Review";
+import { topicLabels as labels } from "./topics";
+import { timeLabel } from "./time";
+import { Elapsed } from "./PracticeClock";
+import type { Session } from "./practiceSession";
 
 type Topic = { name: string; covered: boolean; available: "near" | "far" | "none"; distance?: number | null };
 type CoverageData = { start: string; end: string; target: number; topics: Topic[] };
-const scopes: Record<Scope, string> = { profile: "账户", rating: "比赛历史", catalog: "题库", submissions: "提交记录", sources: "提交源码" };
-const cnTime = new Intl.DateTimeFormat("zh-CN", {
-  timeZone: "Asia/Shanghai", month: "2-digit", day: "2-digit",
-  hour: "2-digit", minute: "2-digit", hourCycle: "h23",
-});
-const timeLabel = (seconds: number) => cnTime.format(seconds * 1000);
-
-function duration(seconds: number) {
-  return [Math.floor(seconds / 3600), Math.floor(seconds / 60) % 60, seconds % 60]
-    .map((part) => String(part).padStart(2, "0")).join(":");
-}
-
 export function Coverage({ bound, revision }: { bound: boolean; revision: string }) {
   const { data, error, retry } = useSnapshot<CoverageData>(bound ? "/api/coverage" : null, revision);
   const heading = <div className="section-heading"><h2>算法主题覆盖</h2><span className="period-label">14 天周期</span></div>;
@@ -44,28 +37,6 @@ export function Coverage({ bound, revision }: { bound: boolean; revision: string
         <small>{topic.covered ? "已推荐" : !data || topic.available === "near" ? "待补齐"
           : topic.available === "far" ? `最近相差 ${topic.distance} 分` : "±600 内无题"}</small>
       </li>)}
-    </ul>
-  </section>;
-}
-
-export function SyncPanel({ data }: { data: Dashboard }) {
-  const stateLabel: Record<SyncState["status"], string> = {
-    idle: "待同步", running: "同步中", ready: "已同步", failed: "同步失败",
-  };
-  return <section className="panel sync-panel">
-    <h2>同步状态</h2>
-    <ul className="sync-list">
-      {(Object.keys(scopes) as Scope[]).filter((scope) => scope !== "sources" || data.sourceConfigured).map((scope) => {
-        const state = data.sync[scope];
-        const checkpoint = state?.checkpoint;
-        const detail = state?.error || ((scope === "submissions" || scope === "sources") && state?.status === "running" && !checkpoint?.complete
-          ? checkpoint?.catchUp ? "正在追平新增提交" : checkpoint?.offset ? `正在导入历史记录，已扫描约 ${checkpoint.offset - 1} 条` : "正在拉取最近提交"
-          : state?.success ? `上次成功 ${timeLabel(state.success)}` : "");
-        return <li key={scope}><div><span>{scopes[scope]}</span><span className={`sync-status ${state?.status ?? "idle"}`}>
-          {stateLabel[state?.status ?? "idle"]}</span></div>
-          {detail && <small className="muted">{detail}</small>}
-        </li>;
-      })}
     </ul>
   </section>;
 }
@@ -101,13 +72,21 @@ function Recommendation({ session }: { session: Session }) {
         </li>;
       })}
     </ol>
-    <small>主动跳过或至少 3 次有效提交后仍未通过，记为遇到困难。每题只统计一次。</small>
+    <small>首次通过前仍有待判提交的题暂不计入样本。主动跳过或至少 3 次有效提交后仍未通过，记为遇到困难。每题只统计一次。</small>
   </details>;
 }
 
-export function PracticeList({ session, revision, takenAt, now, busy, onAction, notificationPermission, enableNotification,
+function refreshOtherPreviews(versions: Map<number, number>, changed: number) {
+  const next = new Map(versions);
+  for (const [position, version] of versions) {
+    if (position !== changed) next.set(position, version + 1);
+  }
+  return next;
+}
+
+export function PracticeList({ session, revision, busy, onAction, notificationPermission, enableNotification,
   reviewModel, reviewPosition, reviewBack }: {
-  session: Session; revision: string; takenAt: number; now: number; busy: boolean;
+  session: Session; revision: string; busy: boolean;
   reviewPosition: number | null;
   reviewBack: ReviewBack;
   reviewModel: ModelSelection;
@@ -115,15 +94,16 @@ export function PracticeList({ session, revision, takenAt, now, busy, onAction, 
   notificationPermission: NotificationPermission | "unavailable";
   enableNotification: () => void;
 }) {
+  const [previewVersions, onQueueChange] = useReducer(refreshOtherPreviews, session.items,
+    items => new Map(items.map(item => [item.position, 0])));
   const solved = session.items.filter(item => item.acceptedAt !== null).length;
   const skipped = session.items.filter(item => item.skipped && item.acceptedAt === null).length;
   const lastRemaining = solved + skipped === session.items.length - 1;
-  const totalSeconds = session.items.reduce((total, item) => total + elapsedAt(item, takenAt, now), 0);
   return <section className="practice-list" aria-label="练习题目">
     <div className="list-heading">
       <div><h2>{session.end === null ? "当前练习" : "练习详情"}</h2>
         <p className="muted">{timeLabel(session.start)} · 目标难度 {session.target}</p>
-        <p className="practice-progress">已通过 {solved}/{session.items.length}{skipped > 0 && ` · 已跳过 ${skipped} 题`} · 累计用时 {duration(totalSeconds)}</p></div>
+        <p className="practice-progress">已通过 {solved}/{session.items.length}{skipped > 0 && ` · 已跳过 ${skipped} 题`} · 累计用时 <Elapsed items={session.items}/></p></div>
       {session.end === null
         ? <div className="action-inline">
           {notificationPermission === "default" && <button className="button subtle"
@@ -136,8 +116,8 @@ export function PracticeList({ session, revision, takenAt, now, busy, onAction, 
     </div>
     <Recommendation session={session} />
     {session.items.map((item) => {
-      const seconds = elapsedAt(item, takenAt, now);
       const canPractice = session.end === null && item.acceptedAt === null;
+      const origin = item.position === 1 ? session.recommendation?.origin : undefined;
       const openProblem = () => { if (canPractice && !item.skipped && !item.running) void onAction("start", item.position); };
       return <article key={item.position} className={item.running ? "panel problem timing" : "panel problem"}>
         <div className="problem-head">
@@ -165,6 +145,11 @@ export function PracticeList({ session, revision, takenAt, now, busy, onAction, 
         </div>
         {item.position === 1 && session.recommendation?.feedback &&
           <PracticeFeedback feedback={session.recommendation.feedback} rating={item.rating} />}
+        {origin && <div className="practice-origin">
+          <p>原题 <a href={problemUrl(origin.contest, origin.index)} target="_blank" rel="noreferrer">
+            {origin.contest}{origin.index}</a> 的复盘建议　{origin.practice}</p>
+          {origin.variant && <VariantAdvice variant={origin.variant} />}
+        </div>}
         {item.focusRequirement && <p className="muted">练习要求　{item.focusRequirement}</p>}
         {item.focusMistake && <p className="muted">易错点　{item.focusMistake}</p>}
         {item.focusRationale && <details className="review-materials">
@@ -173,8 +158,8 @@ export function PracticeList({ session, revision, takenAt, now, busy, onAction, 
           {item.focusReference && <p><a href={item.focusReference} target="_blank" rel="noreferrer">查看题目参考</a></p>}
         </details>}
         <div className="problem-controls">
-          <div className="metrics-inline"><span className={item.running ? "running time" : "time"}>{duration(seconds)}</span>
-            <span className="muted">{item.attempts} 次提交</span></div>
+          <div className="metrics-inline"><span className={item.running ? "running time" : "time"}><Elapsed items={[item]}/></span>
+            <span className="muted">{item.settled} 次有效提交{item.pending > 0 && ` · ${item.pending} 次判定中`}</span></div>
           <div className="action-inline">
             {canPractice && !item.skipped && <button className="button small subtle" disabled={busy}
               title="停止本题计时，推荐时会记为遇到困难" onClick={() => {
@@ -183,11 +168,12 @@ export function PracticeList({ session, revision, takenAt, now, busy, onAction, 
               }}>{lastRemaining ? "跳过并结束本组" : "跳过本题"}</button>}
             {canPractice && <button className="button small" disabled={busy}
               onClick={() => void onAction(item.skipped ? "undoSkip" : item.running ? "pause" : "start", item.position)}>
-              {item.skipped ? "撤销跳过" : item.running ? "暂停" : seconds ? "继续计时" : "开始计时"}</button>}
+              {item.skipped ? "撤销跳过" : item.running ? "暂停" : item.elapsed ? "继续计时" : "开始计时"}</button>}
           </div>
         </div>
         <Assist key={session.id+"/"+item.position} id={session.id} position={item.position} nextModel={reviewModel} />
-        <Review id={session.id} position={item.position} contest={item.contest} nextModel={reviewModel} revision={revision}
+        <Review id={session.id} position={item.position} contest={item.contest} nextModel={reviewModel}
+          revision={revision + "/" + previewVersions.get(item.position)} onQueueChange={onQueueChange}
           draftKey={`cf-review:${session.start}:${session.id}:${item.position}:${item.contest}${item.index}`}
           back={item.position === reviewPosition ? reviewBack : undefined}/>
       </article>;

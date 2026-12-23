@@ -1,4 +1,4 @@
-#include "recommend.h"
+#include "focus_plan.h"
 
 #include <algorithm>
 #include <cstdlib>
@@ -14,25 +14,8 @@ bool overlaps(const std::set<std::string> &skills, const std::set<std::string> &
     return std::any_of(skills.begin(), skills.end(), [&](const auto &key) { return seen.count(key); });
 }
 
-bool needsInteraction(const Candidate &c) {
-    return c.tags.count("interactive") || c.tags.count("communication");
-}
-
-// Keep the same tie breakers in previews and sessions. A tag alone is weaker
-// evidence than a matching primary topic when substituting for a diagnosis.
-auto focusScore(const Candidate &c, int target, const Coverage &coverage, const std::string &topic) {
-    const int distance = std::abs(c.rating - target);
-    return std::make_tuple(std::max(0, distance - standardWindow), c.tried, c.coverageTopic != topic, needsInteraction(c), distance,
-                           !coverage.uncovered.count(c.coverageTopic), c.lastRecommended,
-                           c.rotation, c.contest, std::cref(c.index));
-}
-
-bool reserved(const Candidate &c, const FocusQueue &queue) {
-    return queue.reservedProblems.count(c.id) || overlaps(c.skills, queue.reservedSkills);
-}
-
 auto groupScore(const Candidate &c, int target, const Coverage &coverage,
-                const std::vector<Candidate> &picked, const FocusQueue &queue) {
+                const std::vector<Candidate> &picked, const FocusQueue &queue, const FocusPlan &focus) {
     const int distance = std::abs(c.rating - target);
     bool sameTopic = false, sameSkill = false, sameContest = false;
     for (const auto &other : picked) {
@@ -46,21 +29,20 @@ auto groupScore(const Candidate &c, int target, const Coverage &coverage,
     const auto count = coverage.counts.find(c.coverageTopic);
     const int frequency = count == coverage.counts.end() ? 0 : count->second;
     const bool freshSkill = picked.size() < 2 && !c.skills.empty() && !overlaps(c.skills, coverage.skills);
+    // Don't consume a future follow-up as filler when another fresh problem
+    // is available within 200 points. Keep a fallback for sparse catalogs.
     return std::make_tuple(distance > preferredRatingWindow ? distance : 0, c.repeated,
-                           distance <= radius ? 0 : distance, reserved(c, queue), c.tried,
+                           distance > coverageWindow ? distance : 0, focus.held.count(c.id) != 0, queue.reserved(c),
+                           distance <= radius ? 0 : distance, c.tried,
                            sameTopic, !gain, distance > standardWindow,
-                           needsInteraction(c), sameSkill, sameContest, frequency, !freshSkill, distance,
+                           c.needsInteraction(), sameSkill, sameContest, frequency, !freshSkill, distance,
                            c.lastRecommended, c.rotation, c.contest, std::cref(c.index));
 }
 
 }  // namespace
 
-int Feedback::aim(int target) const {
-    if (needsSupport()) return std::max(800, std::min(target, rating - standardWindow));
-    // Advance one step after a clean solve. A hard-won solve calls for another
-    // example at the same level, without lifting the entire group's target.
-    const int step = attempts == 1 ? standardWindow : 0;
-    return std::max(800, std::min(target + step, rating + step));
+bool FocusQueue::reserved(const Candidate &c) const {
+    return reservedProblems.count(c.id) || overlaps(c.skills, reservedSkills);
 }
 
 PracticePlan planPractice(int base, const std::vector<Performance> &recent) {
@@ -101,43 +83,6 @@ PracticePlan planPractice(int base, const std::vector<Performance> &recent) {
     return plan;
 }
 
-std::optional<FocusMatch> findFocusMatch(const std::vector<Candidate> &candidates, int target,
-                                        const Coverage &coverage, const FocusQueue &queue,
-                                        std::optional<std::size_t> only) {
-    for (const bool matchSkill : {true, false}) {
-        for (const int window : {preferredRatingWindow, maxRatingWindow}) {
-            for (std::size_t index = 0; index < queue.notes.size(); ++index) {
-                if (only && index != *only) continue;
-                const auto &note = queue.notes[index];
-                if (matchSkill ? note.skill.empty() : note.exactMatchOnly) continue;
-                const auto &feedback = note.feedback;
-                const int aim = feedback ? feedback->aim(target) : target;
-                const auto score = [&](const Candidate &c) {
-                    return std::make_tuple(feedback ? std::abs(c.rating - aim) : 0,
-                                           focusScore(c, target, coverage, note.topic));
-                };
-                auto best = candidates.size();
-                for (std::size_t i = 0; i < candidates.size(); ++i) {
-                    const auto &candidate = candidates[i];
-                    if (queue.reservedProblems.count(candidate.id) ||
-                        (!matchSkill && overlaps(candidate.skills, queue.reservedSkills))) continue;
-                    if (feedback && feedback->needsSupport() && candidate.rating > feedback->rating) continue;
-                    if (note.isRetry() && candidate.tried) continue;
-                    const bool matches = matchSkill ? candidate.skills.count(note.skill) != 0
-                                                   : candidate.tags.count(note.topic) != 0;
-                    if (matches && candidate.id != note.problem && !candidate.repeated &&
-                        std::abs(candidate.rating - target) <= window &&
-                        (best == candidates.size() || score(candidate) < score(candidates[best]))) {
-                        best = i;
-                    }
-                }
-                if (best != candidates.size()) return FocusMatch{best, index, matchSkill};
-            }
-        }
-    }
-    return std::nullopt;
-}
-
 Selection chooseFour(std::vector<Candidate> candidates, const PracticePlan &plan,
                      const Coverage &coverage, const FocusQueue &queue) {
     Selection selection;
@@ -150,33 +95,20 @@ Selection chooseFour(std::vector<Candidate> candidates, const PracticePlan &plan
         if (candidate != candidates.end() - 1) *candidate = std::move(candidates.back());
         candidates.pop_back();
     };
-    if (const auto match = findFocusMatch(candidates, target, coverage, queue)) {
+    const auto focus = planFocus(candidates, plan, coverage, queue);
+    if (const auto &match = focus.next) {
         selection.focus = queue.notes[match->note];
         selection.matchedSkill = match->matchedSkill;
         pick(candidates.begin() + match->candidate);
-    } else {
-        for (const auto &priority : plan.priorities) {
-            auto best = candidates.end();
-            for (auto it = candidates.begin(); it != candidates.end(); ++it) {
-                const bool matches = priority.skill.empty() ? it->coverageTopic == priority.topic
-                                                            : it->skills.count(priority.skill) != 0;
-                if (!matches || it->tried || it->repeated || reserved(*it, queue) ||
-                    std::abs(it->rating - target) > standardWindow) continue;
-                if (best == candidates.end() || focusScore(*it, target, coverage, priority.topic) <
-                                                focusScore(*best, target, coverage, priority.topic))
-                    best = it;
-            }
-            if (best == candidates.end()) continue;
-            selection.reinforcement = priority;
-            pick(best);
-            break;
-        }
+    } else if (const auto &fallback = focus.reinforcement) {
+        selection.reinforcement = fallback->priority;
+        pick(candidates.begin() + fallback->candidate);
     }
     while (!candidates.empty() && selection.problems.size() < 4) {
         pick(std::min_element(candidates.begin(), candidates.end(),
             [&](const Candidate &left, const Candidate &right) {
-                return groupScore(left, target, coverage, selection.problems, queue) <
-                       groupScore(right, target, coverage, selection.problems, queue);
+                return groupScore(left, target, coverage, selection.problems, queue, focus) <
+                       groupScore(right, target, coverage, selection.problems, queue, focus);
             }));
     }
     return selection;

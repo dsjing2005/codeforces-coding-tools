@@ -1,9 +1,16 @@
 #include "common.h"
 #include "analysis.h"
+#include "review_status.h"
 #include "dashboard.h"
 #include "practice.h"
+#include "practice_progress.h"
+#include "statement_service.h"
+#include "luogu.h"
 #include "sync.h"
+#include "codeforces_client.h"
+#include "cf_handle.h"
 
+#include <algorithm>
 #include <iostream>
 #include <regex>
 #include <trantor/utils/ConcurrentTaskQueue.h>
@@ -112,9 +119,27 @@ int main(int argc, char **argv) {
             " dbname=postgres user=cf_guide connect_timeout=5 application_name=cf_guide", 2);
         database->setTimeout(10.0);
         auto &app = drogon::app();
-        SyncRunner sync(*database, app.getLoop(), origin);
-        AnalysisRunner analysis(*database, sync, app.getLoop(), modelPort);
+        CodeforcesClient codeforces(app.getLoop(), origin);
+        SyncRunner sync(*database, codeforces);
+        StatementService::Mirror mirror;
+        if (origin == "https://codeforces.com") {
+            char setting[8]{};
+            if (GetEnvironmentVariableA("CF_LUOGU_FALLBACK", setting, sizeof(setting)) != 1 || setting[0] != '0')
+                mirror = fetchLuoguPage;
+        } else if (std::regex_match(origin, std::regex(R"(http://127\.0\.0\.1:[0-9]{1,5})"))) {
+            // Local fixtures must never cause a request to an external site.
+            mirror = [&](const std::string &key) {
+                const auto [result, response] = codeforces.fetchStatementPage("/problem/CF" + key);
+                return result == drogon::ReqResult::Ok && response && response->statusCode() == drogon::k200OK
+                    ? std::string(response->body()) : std::string{};
+            };
+        }
+        StatementService statements(*database, [&](const std::string &path) {
+            return codeforces.fetchStatementPage(path);
+        }, std::move(mirror));
+        AnalysisRunner analysis(*database, statements, app.getLoop(), modelPort);
         trantor::ConcurrentTaskQueue work(2, "cf-http");
+        trantor::ConcurrentTaskQueue statementWork(2, "cf-statement");
 
         route("/healthz", drogon::Get, work, port, [&](const Request &) {
             database->execSqlSync("SELECT 1 FROM profiles LIMIT 1");
@@ -133,15 +158,30 @@ int main(int argc, char **argv) {
                 throw ApiError(400, "无效的页码");
             }
             const auto type = request->getParameter("type");
-            return recordPage(*database, type, std::stoi(page),
-                              request->getParameter("q"), request->getParameter("day"),
-                              request->getParameter(type == "reviews" ? "status" : "verdict"),
-                              request->getParameter("topic"), request->getParameter("sort"));
+            return recordPage(*database, type, std::stoi(page), {
+                request->getParameter("q"), request->getParameter("day"),
+                request->getParameter(type == "reviews" ? "status" : "verdict"),
+                request->getParameter("topic"), request->getParameter("sort"), request->getParameter("source")
+            });
         });
         route("/api/dashboard", drogon::Get, work, port, [&](const Request &request) {
-            auto body = dashboard(*database, request->getParameter("history") != "0",
-                                  request->getParameter("coverage") != "0");
-            body["job"] = sync.progress();
+            // Read the worker first. It marks itself idle only after committing the
+            // final scope, so a poll that observes completion reads the committed rows.
+            auto job = sync.progress();
+            const auto read = [&] {
+                return dashboard(*database, request->getParameter("history") != "0",
+                                 request->getParameter("coverage") != "0");
+            };
+            auto body = read();
+            if (!job["running"].asBool()) {
+                // An automatic sync may have started while the dashboard was being read.
+                const auto &scopes = body["sync"];
+                if (std::any_of(scopes.begin(), scopes.end(), [](const JsonValue &s) { return s["status"] == "running"; })) {
+                    job = sync.progress();
+                    if (!job["running"].asBool()) body = read();
+                }
+            }
+            body["job"] = std::move(job);
             return body;
         });
         route("/api/coverage", drogon::Get, work, port, [&](const Request &) {
@@ -167,6 +207,13 @@ int main(int argc, char **argv) {
             sync.request("", true, true);
             return ok();
         }, 202);
+        route("/api/statement", drogon::Post, statementWork, port, [&](const Request &request) {
+            const auto &body = *request->getJsonObject();
+            if (!body["id"].isString() || !body["position"].isInt() ||
+                body["position"].asInt()<1 || body["position"].asInt()>4 || body.size()!=2)
+                throw ApiError(400, "请指定练习组和题目位置");
+            return statements.check(parseSession(body["id"].asString()), body["position"].asInt());
+        });
         route("/api/assist", drogon::Get, work, port, [&](const Request &request) {
             return analysis.assistStatus(parseSession(request->getParameter("id")),
                                          parsePosition(request->getParameter("position")));
@@ -178,8 +225,16 @@ int main(int argc, char **argv) {
                 throw ApiError(400, "无效的练习位置");
             return analysis.assist(parseSession(body["id"].asString()), body["position"].asInt(), body);
         }, 202);
+        route("/api/assist/cancel", drogon::Post, work, port, [&](const Request &request) {
+            const auto &body = *request->getJsonObject();
+            if (!body["id"].isString() || !body["position"].isInt() || !body["run"].isString() ||
+                body["position"].asInt()<1 || body["position"].asInt()>4)
+                throw ApiError(400, "无效的解题辅助任务");
+            return analysis.cancelAssist(parseSession(body["id"].asString()), body["position"].asInt(),
+                                         parseId(body["run"].asString(), "无效的解题辅助任务编号"));
+        });
         route("/api/review", drogon::Get, work, port, [&](const Request &request) {
-            return analysis.status(parseSession(request->getParameter("id")),
+            return review::status(*database, statements, parseSession(request->getParameter("id")),
                                    parsePosition(request->getParameter("position")),
                                    request->getParameter("pendingAttempt"));
         });
@@ -187,12 +242,11 @@ int main(int argc, char **argv) {
             const auto &body = *request->getJsonObject();
             if (!body["id"].isString() || !body["position"].isInt() || body["position"].asInt()<1 ||
                 body["position"].asInt()>4 || !body["run"].isString() || !body["revision"].isInt() ||
-                !body["dismiss"].isBool() || !body["topic"].isString() || !body["skill"].isString()) {
-                throw ApiError(400, "无效的补练选择");
+                body["dismiss"] != true || body.isMember("topic") || body.isMember("skill")) {
+                throw ApiError(400, "仅可停止后续补练。要更正诊断，请补充想法并重新分析。");
             }
-            return analysis.selectFocus(parseSession(body["id"].asString()), body["position"].asInt(),
-                parseId(body["run"].asString(), "无效的复盘编号"), body["revision"].asInt(),
-                body["dismiss"].asBool(), body["topic"].asString(), body["skill"].asString());
+            return analysis.dismissFocus(parseSession(body["id"].asString()), body["position"].asInt(),
+                parseId(body["run"].asString(), "无效的复盘编号"), body["revision"].asInt());
         });
         route("/api/review/cancel", drogon::Post, work, port, [&](const Request &request) {
             const auto &body = *request->getJsonObject();
@@ -204,7 +258,7 @@ int main(int argc, char **argv) {
                                    parseId(body["attempt"].asString(), "无效的复盘任务编号"));
         });
         route("/api/review/source", drogon::Get, work, port, [&](const Request &request) {
-            return analysis.acceptedSource(parseSession(request->getParameter("id")),
+            return review::reviewSource(*database, parseSession(request->getParameter("id")),
                 parsePosition(request->getParameter("position")),
                 parseId(request->getParameter("submission"), "无效的提交编号"));
         });
@@ -213,13 +267,16 @@ int main(int argc, char **argv) {
             if (!body["id"].isString() || !body["position"].isInt() ||
                 !body["action"].isString() || !body["text"].isString() ||
                 (body.isMember("reflection") && !body["reflection"].isString()) ||
+                (body.isMember("answerStatement") && !body["answerStatement"].isString()) ||
                 (body.isMember("expected") && !body["expected"].isObject())) {
                 throw ApiError(400, "无效的复盘请求");
             }
             const auto reflection = body.isMember("reflection")
                 ? std::optional<std::string>(body["reflection"].asString()) : std::nullopt;
             return analysis.request(parseSession(body["id"].asString()), body["position"].asInt(),
-                                    body["action"].asString(), body["text"].asString(), reflection, body["expected"]);
+                                    body["action"].asString(), body["text"].asString(), reflection, body["expected"],
+                                    body.isMember("answerStatement") ? std::optional(body["answerStatement"].asString())
+                                                                      : std::nullopt);
         }, 202);
         route("/api/contests", drogon::Get, work, port, [&](const Request &) {
             return sync.contests();
@@ -230,8 +287,7 @@ int main(int argc, char **argv) {
         route("/api/bind", drogon::Post, work, port, [&](const Request &request) {
             const auto &body = *request->getJsonObject();
             const auto value = body["handle"];
-            static const std::regex format("[A-Za-z0-9_.-]{1,30}");
-            if (!value.isString() || !std::regex_match(value.asString(), format)) {
+            if (!value.isString() || !validHandle(value.asString())) {
                 throw ApiError(400, "请输入有效的 Codeforces handle");
             }
             sync.request(value.asString(), true);

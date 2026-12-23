@@ -1,12 +1,26 @@
 -- Analytics and the paged backlog use the same problem keys and valid verdicts.
-CREATE OR REPLACE VIEW learning_attempts AS
+-- Keep unresolved rows for ordering only. NULL is an unknown outcome, not a failure.
+CREATE OR REPLACE VIEW learning_submissions AS
 SELECT coalesce(p.contest_id,x.cf_contest_id) AS contest,
        coalesce(p.problem_index,x.cf_problem_index) AS idx, x.problem_id,
-       x.submitted_at, x.cf_submission_id, x.verdict, x.verdict='OK' AS ac,
+       x.submitted_at, x.cf_submission_id, x.verdict, nullif(x.verdict,'TESTING')='OK' AS ac,
        (x.submitted_at AT TIME ZONE 'Asia/Shanghai')::date AS day
 FROM submissions x LEFT JOIN problems p ON p.id=x.problem_id
-WHERE x.profile_id=1 AND x.verdict NOT IN ('TESTING','SKIPPED')
+WHERE x.profile_id=1 AND x.verdict IS DISTINCT FROM 'SKIPPED'
   AND (x.problem_id IS NOT NULL OR (x.cf_contest_id IS NOT NULL AND x.cf_problem_index IS NOT NULL));
+
+CREATE OR REPLACE VIEW learning_attempts AS
+SELECT * FROM learning_submissions WHERE ac IS NOT NULL;
+
+-- Resolve the full history before filtering on metadata, including submissions
+-- that only have a Codeforces key. Break timestamp ties with the submission ID.
+CREATE OR REPLACE VIEW learning_outcomes AS
+SELECT contest,idx,max(problem_id) AS pid,min(day) FILTER (WHERE ac IS NOT NULL) AS first_day,
+       max(submitted_at) FILTER (WHERE ac IS NOT NULL) AS last_attempt,count(ac) AS attempts,
+       (array_agg(ac ORDER BY submitted_at,cf_submission_id))[1] AS first_ac,
+       min(submitted_at) FILTER (WHERE ac) AS solved,
+       (array_agg(verdict ORDER BY submitted_at DESC,cf_submission_id DESC) FILTER (WHERE ac IS NOT NULL))[1] AS verdict
+FROM learning_submissions GROUP BY contest,idx HAVING count(ac)>0;
 
 -- A single on-demand snapshot. No source code or individual submissions leave the database.
 CREATE OR REPLACE VIEW learning_analytics AS
@@ -14,13 +28,8 @@ WITH calendar AS (
     SELECT (statement_timestamp() AT TIME ZONE 'Asia/Shanghai')::date AS today,
            (SELECT rating FROM profiles WHERE id=1) AS rating
 ), attempts AS (
-    SELECT contest,idx,problem_id,submitted_at,cf_submission_id,ac,day FROM learning_attempts
-), outcomes AS (
-    SELECT contest,idx,max(problem_id) AS pid,min(day) AS first_day,
-           max(submitted_at) AS last_attempt,count(*) AS attempts,
-           (array_agg(ac ORDER BY submitted_at,cf_submission_id))[1] AS first_ac,
-           min(submitted_at) FILTER (WHERE ac) AS solved
-    FROM attempts GROUP BY contest,idx
+    SELECT contest,idx,day FROM learning_attempts
+    WHERE day>(SELECT today-180 FROM calendar)
 ), timed AS (
     SELECT problem_id,accepted_at,max(elapsed_seconds) AS seconds
     FROM practice_progress
@@ -29,19 +38,18 @@ WITH calendar AS (
 ), facts AS (
     SELECT o.*,o.solved IS NOT NULL AS ac,p.rating AS difficulty,p.tags,p.title,t.seconds,
            (o.solved AT TIME ZONE 'Asia/Shanghai')::date AS solved_day
-    FROM outcomes o LEFT JOIN problems p ON p.id=o.pid
+    FROM learning_outcomes o LEFT JOIN problems p ON p.id=o.pid
     LEFT JOIN timed t ON t.problem_id=o.pid AND t.accepted_at=o.solved
 ), topic_samples AS (
     SELECT tag,ac,first_ac,seconds,difficulty,contest,idx,title,attempts,last_attempt,
-           CASE WHEN first_day>today-90 THEN 1.5 ELSE 1 END AS weight,
+           CASE WHEN first_ac IS NULL THEN 0 WHEN first_day>today-90 THEN 1.5 ELSE 1 END AS weight,
            55*ac::int + 35*first_ac::int +
            coalesce(10*1800.0/(1800+seconds),5) +
            CASE WHEN difficulty IS NULL OR rating IS NULL THEN 0
                 ELSE greatest(-15,least(15,(difficulty-rating)/40.0)) END AS points
     FROM facts CROSS JOIN calendar
     CROSS JOIN LATERAL (SELECT DISTINCT unnest(tags) AS tag) topics
-    WHERE tag IN ('dp','greedy','graphs','math','data structures','binary search',
-                  'strings','constructive algorithms','two pointers')
+    WHERE tag=ANY(practice_topics())
 ), unsolved AS (
     SELECT tag,contest,idx,title,difficulty,attempts,
            (last_attempt AT TIME ZONE 'Asia/Shanghai')::date AS day,
@@ -56,7 +64,7 @@ WITH calendar AS (
     SELECT f.session_id,f.position,f.recommended_at,jsonb_build_object(
         'id',f.session_id::text,'position',f.position,'contest',p.contest_id,'index',p.problem_index,
         'title',p.title,'difficulty',f.recommended_rating,'topic',f.topic,'skill',k.label,
-        'reinforcement',f.reinforcement,'attempts',f.attempts,
+        'reinforcement',f.reinforcement,'attempts',f.attempts,'pending',f.pending,
         'retry',coalesce((s.recommendation->'feedback'->>'retry')::boolean,false),
         'day',(f.recommended_at AT TIME ZONE 'Asia/Shanghai')::date,
         'solvedDay',(f.accepted_at AT TIME ZONE 'Asia/Shanghai')::date,
@@ -75,7 +83,7 @@ WITH calendar AS (
       AND f.recommended_at>=((today-89)::timestamp AT TIME ZONE 'Asia/Shanghai')
 ), skills AS (
     SELECT tag,count(*) AS total,count(*) FILTER (WHERE ac) AS solved,
-           count(*) FILTER (WHERE first_ac) AS first,round(avg(difficulty)) AS difficulty,
+           count(*) FILTER (WHERE first_ac) AS first,count(first_ac) AS "firstKnown",round(avg(difficulty)) AS difficulty,
            count(seconds) AS timed,round(avg(seconds)) AS seconds,
            round((sum(weight*greatest(0,least(100,points)))+250)/(sum(weight)+5)) AS score
     FROM topic_samples GROUP BY tag
@@ -101,14 +109,15 @@ WITH calendar AS (
     SELECT day,count(DISTINCT (contest,idx)) AS total FROM attempts,calendar
     WHERE day>today-180 GROUP BY day
 ), first_attempts AS (
-    SELECT first_day AS day,count(*) AS started,count(*) FILTER (WHERE first_ac) AS first
+    SELECT first_day AS day,count(*) AS started,count(*) FILTER (WHERE first_ac) AS first,
+           count(first_ac) AS known
     FROM facts,calendar WHERE first_day>today-180 GROUP BY first_day
 ), first_solves AS (
     SELECT solved_day AS day,count(*) AS solved
     FROM facts,calendar WHERE solved_day>today-180 GROUP BY solved_day
 ), daily AS (
     SELECT day,coalesce(total,0) AS total,coalesce(started,0) AS started,
-           coalesce(first,0) AS first,coalesce(solved,0) AS solved
+           coalesce(first,0) AS first,coalesce(known,0) AS "firstKnown",coalesce(solved,0) AS solved
     FROM (SELECT today-i AS day FROM calendar CROSS JOIN generate_series(0,179) i) dates
     LEFT JOIN activity USING(day)
     LEFT JOIN first_attempts USING(day)
@@ -119,7 +128,8 @@ WITH calendar AS (
 )
 SELECT jsonb_build_object(
     'rating',rating,'total',count(contest),'solved',count(*) FILTER (WHERE ac),
-    'first',count(*) FILTER (WHERE first_ac),'timed',count(seconds),'seconds',round(avg(seconds)),
+    'first',count(*) FILTER (WHERE first_ac),'firstKnown',count(first_ac),
+    'timed',count(seconds),'seconds',round(avg(seconds)),
     'skills',coalesce((SELECT jsonb_agg(skills) FROM skills),'[]'::jsonb),
     'practiceLinks',coalesce((SELECT jsonb_object_agg(tag,problems) FROM practice_links),'{}'::jsonb),
     'followUps',coalesce((SELECT jsonb_agg(entry ORDER BY recommended_at DESC,session_id DESC,position)

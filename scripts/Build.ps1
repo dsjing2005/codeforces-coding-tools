@@ -39,5 +39,7 @@ $configure = @(
 )
 & cmake.exe @configure
 if ($LASTEXITCODE -ne 0) { throw 'CMake configure failed.' }
-& cmake.exe --build $output --config Release --parallel
-if ($LASTEXITCODE -ne 0) { throw 'Backend build failed.' }
+# Let CMake honor CMAKE_BUILD_PARALLEL_LEVEL. The default build has a single
+# executable depending on one library, so it needs no extra MSBuild workers.
+& cmake.exe --build $output --config Release
+if ($LASTEXITCODE -ne 0) { throw "Backend build failed (exit code $LASTEXITCODE)." }

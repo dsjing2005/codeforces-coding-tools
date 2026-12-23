@@ -1,9 +1,11 @@
-param([ValidateRange(0, 900)][int]$PreviewSeconds = 0)
+param([ValidateRange(0, 900)][int]$PreviewSeconds = 0, [switch]$IncludeReview, [string]$OutputDir)
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
 $bin = Join-Path $root 'tools/postgresql/bin'
-$backend = Join-Path $root 'build/backend/Release/cf_guide.exe'
+$output = if ($OutputDir) { (Resolve-Path -LiteralPath $OutputDir).Path } else { Join-Path $root 'build' }
+$backend = Join-Path $output 'backend/Release/cf_guide.exe'
+$webRoot = if ($OutputDir) { Join-Path $output 'frontend' } else { Join-Path $root 'frontend/dist' }
 if (-not (Test-Path -LiteralPath $backend)) { throw 'Run scripts/Build.ps1 first.' }
 
 function Get-FreePort {
@@ -26,12 +28,13 @@ $temp = (New-Item -ItemType Directory -Path (Join-Path $build "test-$instance"))
 $cluster = Join-Path $temp 'postgres'
 $previousPassword = $env:PGPASSWORD
 $previousOrigin = $env:CF_API_ORIGIN
+$previousDeepSeekPort = $env:CF_DEEPSEEK_TEST_PORT
 $service = $null
 try {
     $env:CF_API_ORIGIN = 'http://127.0.0.1:1'
     $env:PGPASSWORD = [guid]::NewGuid().ToString('N')
     $env:PGPASSWORD | Set-Content -LiteralPath "$temp/password" -Encoding ascii
-    & "$bin/initdb.exe" -D $cluster -U cf_guide --auth=scram-sha-256 "--pwfile=$temp/password" --locale=C --encoding=UTF8 --no-sync
+    & "$bin/initdb.exe" -D $cluster -U cf_guide --auth=scram-sha-256 "--pwfile=$temp/password" --locale=C --encoding=UTF8 --no-sync -c max_connections=20 -c shared_buffers=8MB
     if ($LASTEXITCODE) { throw 'Test initdb failed.' }
     $dbPort = Get-FreePort
     & "$bin/pg_ctl.exe" -D $cluster -l "$temp/postgres.log" -w -o "-h 127.0.0.1 -p $dbPort" start
@@ -44,9 +47,12 @@ try {
         if ($LASTEXITCODE) { throw "Schema pass $pass failed." }
     }
     $webPort = Get-FreePort
+    do { $mockPort = Get-FreePort } while ($mockPort -eq $webPort)
+    $env:CF_DEEPSEEK_TEST_PORT = "$mockPort"
+    if ($IncludeReview) { $env:CF_API_ORIGIN = "http://127.0.0.1:$mockPort" }
     $url = "http://127.0.0.1:$webPort"
     $service = Start-Process -FilePath $backend -WindowStyle Hidden -WorkingDirectory $temp -PassThru `
-        -ArgumentList "$webPort $dbPort `"$root/frontend/dist`" $instance" `
+        -ArgumentList "$webPort $dbPort `"$webRoot`" $instance $mockPort" `
         -RedirectStandardOutput "$temp/backend.log" -RedirectStandardError "$temp/backend.err"
     $health = $null
     for ($i = 0; $i -lt 30 -and -not $service.HasExited; $i++) {
@@ -62,7 +68,7 @@ INSERT INTO sync_states(profile_id,scope,status,last_success_at,checkpoint)
 VALUES (1,'catalog','ready',now(),'{}'), (1,'submissions','ready',now(),jsonb_build_object('complete',true));
 INSERT INTO problems(contest_id,problem_index,title,rating,tags)
 SELECT 1000+i,'A','Practice '||i,800+i*100,
-       CASE WHEN i=1 THEN ARRAY['dp','math'] ELSE ARRAY['dp'] END
+       CASE WHEN i=1 THEN practice_topics() || ARRAY['trees','untracked'] ELSE ARRAY['dp'] END
 FROM generate_series(1,21) i;
 INSERT INTO submissions(cf_submission_id,profile_id,problem_id,submitted_at,programming_language,verdict)
 SELECT contest_id,1,id,now()-interval '2 days','C++','WRONG_ANSWER' FROM problems;
@@ -86,6 +92,14 @@ VALUES (2001,1,1002,'A',now(),'C++','TIME_LIMIT_EXCEEDED'),
     $unknown = (Invoke-RestMethod "$list&page=2&sort=difficulty").entries[0]
     Assert-Result ($unknown.contest -eq 3000 -and $null -eq $unknown.difficulty) 'Missing catalog entry lost.'
     $report = Invoke-RestMethod "$url/api/analytics"
+    Assert-Result ($report.total -eq 22 -and $report.solved -eq 1 -and $report.skills.Count -eq 20) 'Problem or topic deduplication failed.'
+    foreach ($skill in $report.skills) {
+        $tag = $skill.tag
+        if ($tag -eq 'dp') { continue }
+        $topicPage = Invoke-RestMethod "$list&page=1&topic=$([uri]::EscapeDataString($tag))"
+        Assert-Result ($skill.total -eq 1 -and $skill.solved -eq 0 -and $topicPage.total -eq 1 -and
+            $report.practiceLinks.$tag[0].contest -eq 1001 -and $topicPage.entries[0].contest -eq 1001) "Topic mismatch for $tag"
+    }
     $dp = $report.skills | Where-Object tag -eq 'dp'
     $filtered = Invoke-RestMethod "$list&page=1&topic=dp"
     Assert-Result ($filtered.total -eq 20 -and $filtered.total -eq ($dp.total - $dp.solved)) 'Analytics count mismatch.'
@@ -96,6 +110,13 @@ VALUES (2001,1,1002,'A',now(),'C++','TIME_LIMIT_EXCEEDED'),
     $updated = Invoke-RestMethod "$list&page=1"
     Assert-Result ($updated.total -eq 20 -and -not $updated.more -and 1002 -notin $updated.entries.contest) 'New AC did not clear backlog.'
     Write-Output 'Backlog and analytics checks passed.'
+    if ($IncludeReview) {
+        Invoke-TestSql "UPDATE problems SET tags=ARRAY['dp','math'] WHERE contest_id=1001"
+        & "$bin/psql.exe" @connection -f "$PSScriptRoot/review-fixture.sql"
+        if ($LASTEXITCODE) { throw 'Review fixture failed.' }
+        & node "$PSScriptRoot/test-review.mjs" $url $mockPort $dbPort
+        if ($LASTEXITCODE) { throw 'Review checks failed.' }
+    }
     if ($PreviewSeconds) {
         Write-Output "Test preview at $url for $PreviewSeconds seconds."
         Start-Sleep -Seconds $PreviewSeconds
@@ -103,6 +124,7 @@ VALUES (2001,1,1002,'A',now(),'C++','TIME_LIMIT_EXCEEDED'),
 } finally {
     $env:PGPASSWORD = $previousPassword
     $env:CF_API_ORIGIN = $previousOrigin
+    $env:CF_DEEPSEEK_TEST_PORT = $previousDeepSeekPort
     if ($service -and -not $service.HasExited) { Stop-Process -InputObject $service; $service.WaitForExit() }
     if (Test-Path -LiteralPath "$cluster/postmaster.pid") {
         & "$bin/pg_ctl.exe" -D $cluster -m fast -w stop

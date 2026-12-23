@@ -5,23 +5,21 @@
 #include <optional>
 #include <trantor/utils/ConcurrentTaskQueue.h>
 
-class SyncRunner;
+class StatementService;
 
 class AnalysisRunner {
 public:
-    AnalysisRunner(Database &db, SyncRunner &sync, trantor::EventLoop *loop, int modelPort);
+    AnalysisRunner(Database &db, StatementService &statements, trantor::EventLoop *loop, int modelPort);
     void bindDeepSeek(const std::string &key);
     void unbindDeepSeek();
-    JsonValue status(std::int64_t session, int position, const std::string &pendingAttempt = {});
     JsonValue cancel(std::int64_t session, int position, std::int64_t attempt);
-    JsonValue selectFocus(std::int64_t session, int position, std::int64_t run, int revision,
-                          bool dismiss, const std::string &topic, const std::string &skill);
-    JsonValue acceptedSource(std::int64_t session, int position, std::int64_t submission);
+    JsonValue dismissFocus(std::int64_t session, int position, std::int64_t run, int revision);
     JsonValue request(std::int64_t session, int position, const std::string &action,
                       const std::string &text, const std::optional<std::string> &reflection,
-                      const JsonValue &expected);
+                      const JsonValue &expected, const std::optional<std::string> &answerStatement);
     void recover();
     JsonValue assistStatus(std::int64_t session, int position);
+    JsonValue cancelAssist(std::int64_t session, int position, std::int64_t run);
     JsonValue assist(std::int64_t session, int position, const JsonValue &body);
 
 private:
@@ -35,7 +33,7 @@ private:
     std::string beginCloudDispatch(std::int64_t session, int position, std::int64_t attempt);
 
     Database &db_;
-    SyncRunner &sync_;
+    StatementService &statements_;
     LocalReviewModel localModel_;
     DeepSeekReviewModel cloudModel_;
     trantor::ConcurrentTaskQueue localWorker_{1, "cf-local"};

@@ -1,7 +1,7 @@
 import { memo, useEffect, useState } from "react";
 import { call, problemUrl } from "./api";
-import { reviewStates } from "./Review";
-import { topicLabels } from "./useDashboard";
+import { reviewStates } from "./reviewState";
+import { topicLabels } from "./topics";
 
 type Practice = { id: string; start: number; end: number | null; target: number; codes: string[] };
 type Rating = { id: number; name: string; rank: number; old: number; new: number; at: number };
@@ -12,7 +12,7 @@ type ReviewEntry = {
 };
 type Submission = {
   id: string; contest: number | null; index: string | null; title: string | null;
-  language: string; verdict: string | null; at: number;
+  language: string; verdict: string | null; at: number; hasSource: boolean;
 };
 type Unsolved = {
   contest: number; index: string; title: string | null; difficulty: number | null;
@@ -26,10 +26,10 @@ type Page = { more: boolean } & (
   { type: "submissions"; entries: Submission[] }
 );
 export type RecordFilter = {
-  type: Page["type"]; page: number; q: string; day: string; status: string; topic: string; sort: string;
+  type: Page["type"]; page: number; q: string; day: string; status: string; topic: string; sort: string; source: string;
 };
 export const initialFilter: RecordFilter = {
-  type: "sessions", page: 1, q: "", day: "", status: "", topic: "", sort: "recent",
+  type: "sessions", page: 1, q: "", day: "", status: "", topic: "", sort: "recent", source: "",
 };
 type ChooseRecord = (id: string, position?: number) => void;
 
@@ -74,8 +74,8 @@ function RecordList({ page, onChoose }: { page: Page; onChoose: ChooseRecord }) 
       </span>
       <span className="review-meta">
         <span className={`pill review-${entry.focusState === "pending" ? "question" : entry.state}`}>
-          {entry.focusState === "pending" ? "待确认薄弱点"
-            : entry.focusState === "confirmed" ? (entry.state === "insufficient" ? "手动指定" : "已确认方向")
+          {entry.focusState === "pending" ? "旧版未安排"
+            : entry.focusState === "confirmed" ? "已有补练方向"
             : entry.focusState === "dismissed" ? "不安排补练" : entry.state === "notes" ? "仅保存想法" : reviewStates[entry.state]}
         </span>
         <small>{time.format(entry.at * 1000)}</small>
@@ -106,7 +106,7 @@ function RecordList({ page, onChoose }: { page: Page; onChoose: ChooseRecord }) 
     <tbody>{page.entries.map(entry => <tr key={entry.id}>
       <td>{entry.contest && entry.index ? <a href={problemUrl(entry.contest, entry.index)} target="_blank" rel="noreferrer">
         <strong>{entry.contest}{entry.index}</strong> {entry.title}</a> : (entry.title ?? entry.index ?? "未知题目")}
-        <small>{entry.language} · #{entry.id}</small>
+        <small>{entry.language} · #{entry.id} · {entry.hasSource ? "已保存源码" : "缺少源码"}</small>
         <small className="mobile-time">{time.format(entry.at * 1000)} 北京时间</small></td>
       <td className={entry.verdict === "OK" ? "accepted" : ""}>
         {entry.verdict ? verdictLabels[entry.verdict] ?? entry.verdict : "判定中"}</td>
@@ -122,9 +122,10 @@ export const Records = memo(function Records({ filter, onFilter, onChoose, revis
   const [result, setResult] = useState<{ url: string; page: Page } | null>(null);
   const [error, setError] = useState("");
   const [retry, setRetry] = useState(0);
-  const { type, page, q, day, status, topic, sort } = filter;
+  const { type, page, q, day, status, topic, sort, source } = filter;
   const url = "/api/records?" + new URLSearchParams({
     type, page: String(page), q: q.trim(),
+    ...(type === "submissions" && source ? { source } : {}),
     ...(type === "backlog" ? { topic, sort } : { day, [type === "reviews" ? "status" : "verdict"]: status }),
   });
   const current = result?.url === url ? result.page : null;
@@ -136,8 +137,8 @@ export const Records = memo(function Records({ filter, onFilter, onChoose, revis
       try {
         const response = await call<Page>(url, undefined, signal);
         if (signal.aborted) return;
-        if (response.type === "backlog" && !response.entries.length && filter.page > 1) {
-          // A sync can remove the last problem on the current page.
+        if (!response.entries.length && filter.page > 1) {
+          // A sync can remove the last matching row on a filtered page.
           onFilter({ ...filter, page: 1 });
           return;
         }
@@ -161,7 +162,7 @@ export const Records = memo(function Records({ filter, onFilter, onChoose, revis
     update({ page: next });
     window.scrollTo(0, 0);
   }
-  const filtered = Boolean(q || day || status || topic);
+  const filtered = Boolean(q || day || status || topic || source);
   return <section className="panel records" aria-label="历史记录">
     <div className="tabs" role="group" aria-label="记录类型">
       {([["sessions", "练习"], ["reviews", "复盘"], ["ratings", "比赛"], ["submissions", "提交"], ["backlog", "待补"]] as const).map(([key, label]) =>
@@ -189,11 +190,14 @@ export const Records = memo(function Records({ filter, onFilter, onChoose, revis
           <option value="">全部判定</option><option value="ac">AC</option><option value="failed">未通过</option>
           <option value="pending">判定中</option><option value="skipped">跳过</option>
         </select>
+        <select aria-label="源码状态" value={source} onChange={event => update({ source: event.target.value })}>
+          <option value="">全部源码状态</option><option value="cached">已保存源码</option><option value="missing">缺少源码</option>
+        </select>
       </>}
       {type === "reviews" && <select aria-label="复盘状态" value={status} onChange={event => update({ status: event.target.value })}>
         <option value="">全部状态</option><option value="notes">仅保存想法</option>
         <option value="question">需要补充</option><option value="diagnosis">已有诊断</option>
-        <option value="confirm">待确认薄弱点</option>
+        <option value="followup">已有补练方向</option>
         <option value="pending">排队或分析中</option><option value="unfinished">证据不足或未完成</option>
       </select>}
       {(filtered || sort !== initialFilter.sort) &&

@@ -31,22 +31,6 @@ JsonValue completionBody(const std::string &model, const std::string &instructio
     return body;
 }
 
-const JsonValue &completionChoice(const JsonValue &reply) {
-    static const JsonValue empty;
-    return reply.isObject() && reply["choices"].isArray() && !reply["choices"].empty() &&
-        reply["choices"][0].isObject() ? reply["choices"][0] : empty;
-}
-
-JsonValue parseDecision(const JsonValue &choice, const char *error) {
-    if (choice.isObject() && choice["message"].isObject() && choice["message"]["content"].isString()) {
-        try {
-            const auto decision = decodeJson(choice["message"]["content"].asString());
-            if (decision.isObject()) return decision;
-        } catch (const std::runtime_error &) {}
-    }
-    throw ApiError(502, error);
-}
-
 void checkDeepSeekResponse(drogon::ReqResult result, const drogon::HttpResponsePtr &response, bool dispatched) {
     if (result != drogon::ReqResult::Ok || !response) {
         if (dispatched) throw std::runtime_error("DeepSeek dispatch outcome is unknown");
@@ -170,10 +154,8 @@ JsonValue LocalReviewModel::complete(const std::string &model, const ReviewPromp
         }
         throw ApiError(503, "本地模型当前无法分析，请确认模型就绪后重试");
     }
-    return parseDecision(reply ? completionChoice(*reply) : JsonValue{}, "本地模型返回的分析格式有误");
+    return parseCompletion(reply);
 }
-
-static JsonValue parseAssistReply(const std::shared_ptr<JsonValue> &reply, const JsonValue &params, JsonValue &metrics);
 
 JsonValue LocalReviewModel::assist(const ReviewPrompt &prompt, const JsonValue &params, JsonValue &metrics) {
     waitUntilReady(localReviewModel);
@@ -192,24 +174,7 @@ JsonValue LocalReviewModel::assist(const ReviewPrompt &prompt, const JsonValue &
     const auto reply = response->getJsonObject();
     if (response->statusCode()!=drogon::k200OK || !reply || !reply->isObject())
         throw ApiError(502, "本地模型拒绝请求，请检查上下文长度和模型服务");
-    return parseAssistReply(reply, params, metrics);
-}
-
-static JsonValue parseAssistReply(const std::shared_ptr<JsonValue> &reply, [[maybe_unused]] const JsonValue &params, JsonValue &metrics) {
-    const auto &choice = completionChoice(*reply);
-    const auto &usage = (*reply)["usage"];
-    if (usage.isObject()) for (const auto *key : {"prompt_tokens","completion_tokens"})
-        if (usage[key].isUInt()) metrics[key] = usage[key];
-    if (choice["finish_reason"].isString()) {
-        const auto reason = choice["finish_reason"].asString();
-        metrics["finish"] = reason=="stop" || reason=="length" ? reason : "other";
-    }
-    if (metrics["finish"]=="length") throw ApiError(422, "输出已截断，未保存不完整结果");
-    if (metrics["finish"]!="stop") throw ApiError(502, "模型没有正常结束，请重试");
-    if (!choice["message"].isObject() || !choice["message"]["content"].isString() ||
-        choice["message"]["content"].asString().find_first_not_of(" \t\r\n")==std::string::npos)
-        throw ApiError(502, "模型返回空内容");
-    return parseDecision(choice, "模型返回的 JSON 格式无效");
+    return parseCompletion(reply, &metrics);
 }
 
 DeepSeekReviewModel::DeepSeekReviewModel(trantor::EventLoop *loop)
@@ -233,30 +198,17 @@ void DeepSeekReviewModel::checkKey(const std::string &key, const std::string &mo
 
 std::optional<JsonValue> DeepSeekReviewModel::complete(const std::string &model, const ReviewPrompt &prompt,
                                                        const std::function<std::string()> &beginDispatch) {
-    auto example = decodeJson(R"({"status":"question","summary":"","question":"你的循环何时退出？",
-        "topic":"","issueKey":"none","skillKey":"","skillReason":"","skillEvidenceRefs":[],"skills":[],"evidenceRefs":[]})");
-    if (prompt.schema["properties"].isMember("practice")) example["practice"] = "";
-    const auto system = prompt.instructions + "\n严格使用这个 JSON Schema：" + encodeJson(prompt.schema) +
-        "\nJSON 格式示例：" + encodeJson(example);
-    const auto response = send(completionBody(model, system, prompt.material, 1400), 110, beginDispatch);
+    const auto response = send(completionBody(model, prompt.jsonInstructions(), prompt.material, 2400), 110, beginDispatch);
     if (!response) return std::nullopt;
-    const auto reply = response->getJsonObject();
-    const auto &choice = reply ? completionChoice(*reply) : JsonValue{};
-    if (!choice.isObject() || choice["finish_reason"] != "stop") {
-        throw ApiError(502, "DeepSeek 未返回完整的复盘结果，请重试");
-    }
-    return parseDecision(choice, "DeepSeek 返回的分析格式有误，请重试");
+    return parseCompletion(response->getJsonObject());
 }
 
 std::optional<JsonValue> DeepSeekReviewModel::assist(const ReviewPrompt &prompt, const JsonValue &params,
         JsonValue &metrics, const std::function<std::string()> &beginDispatch) {
-    const auto system = prompt.instructions + "\n严格按此 JSON Schema 返回一个 JSON 对象：" + encodeJson(prompt.schema);
-    const auto response = send(completionBody(deepSeekReviewModel, system, prompt.material,
+    const auto response = send(completionBody(deepSeekReviewModel, prompt.jsonInstructions(), prompt.material,
         params["max_tokens"].asInt()), params["timeout"].asInt(), beginDispatch);
     if (!response) return std::nullopt;
-    const auto reply = response->getJsonObject();
-    if (!reply || !reply->isObject()) throw ApiError(502, "DeepSeek 返回的响应格式无效");
-    return parseAssistReply(reply, params, metrics);
+    return parseCompletion(response->getJsonObject(), &metrics);
 }
 
 drogon::HttpResponsePtr DeepSeekReviewModel::send(JsonValue body, int timeout,

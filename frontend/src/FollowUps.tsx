@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { problemUrl } from "./api";
-import { topicLabels } from "./useDashboard";
+import { topicLabels } from "./topics";
 
 const states = {
   assigned: "暂无有效提交", attempted: "已尝试", blocked: "多次未通过",
@@ -12,7 +12,7 @@ type Target = { id: string; position: number };
 export type FollowUp = Target & {
   contest: number; index: string; title: string; difficulty: number;
   topic: string | null; skill: string | null; reinforcement: boolean; retry: boolean;
-  attempts: number; day: string; solvedDay: string | null;
+  attempts: number; pending?: number; day: string; solvedDay: string | null;
   state: keyof typeof states; origin: Target | null;
 };
 export type FollowUpLocation = { filter: keyof typeof filters; page: number };
@@ -64,7 +64,8 @@ export function FollowUps({ items, restore, onOpenFollowUp }: FollowUpNavigation
           <span className={"pill " + (item.solvedDay ? "ac" : item.state === "blocked" ? "needs-work" : "")}>
             {states[item.state]}
           </span>
-          <small>有效提交 {item.attempts} 次{item.solvedDay && " · " + item.solvedDay + " 通过"}</small>
+          <small>有效提交 {item.attempts} 次{item.pending ? ` · ${item.pending} 次待判` : ""}
+            {item.solvedDay && " · " + item.solvedDay + " 通过"}</small>
         </div>
         <div className="action-inline">
           {origin && <button className="button small" onClick={() => open(origin)}>{item.retry ? "上次补练" : "原题复盘"}</button>}

@@ -1,17 +1,10 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import { call, usePolling } from "./api";
-import type { ModelSelection } from "./Review";
+import { useState } from "react";
+import { nextHint, pending, useAssist, type Run } from "./useAssist";
+import { modelLabel, type ModelSelection } from "./model";
+import { ManualStatement, type ManualSections } from "./Statement";
 
-type Run = {
-  id: string; level: number; state: "queued" | "running" | "done" | "failed";
-  result: Record<string,string> | null; resultSource: string | null; stale: boolean;
-  ms: number | null; metrics: { prompt_tokens?: number; completion_tokens?: number };
-  error: string | null; version: string; source: string; model: string; resultModel: string | null;
-};
-const pending = (run: Run) => run.state === "queued" || run.state === "running";
-const origin = (value: string | null) => value === "manual" ? "手动题面" : "官方题面";
-const modelLabel = (name: string | null) => name === "qwen-feedback" ? "本地 Qwen" :
-  name === "deepseek-flash" ? "云端 DeepSeek" : name || "未记录";
+const origin = (value: string | null) => value === "manual" ? "手动题面" :
+  value === "luogu" ? "洛谷转载英文题面" : "官方题面";
 
 function Solution({ result }: {result: Record<string,string>}) {
   const [notice, setNotice] = useState("");
@@ -34,72 +27,64 @@ function Solution({ result }: {result: Record<string,string>}) {
   </div>;
 }
 
+export function AssistResult({ run, disabled, nextLabel, saved, draft, request, cancel }: {
+  run: Run; disabled: boolean; nextLabel: string; saved: string; draft?: ManualSections;
+  request: (level: number, manual?: ManualSections) => void; cancel: (run: Run) => void;
+}) {
+  const cancelled = run.state === "cancelled";
+  const progress = run.state === "queued" ? "排队中…" :
+    run.cloudStarted ? "已发送至云端，等待结果…" : run.canCancel ? "准备材料中…" : "生成中…";
+  return <div className="assist-result">
+    <div className="action-inline">
+      <strong>{run.level ? run.level+" 级提示" : "完整题解"}</strong>
+      <small className="muted">{modelLabel(run.model)} · {pending(run) && !run.cloudStarted && run.source === "official"
+        ? "自动获取题面" : origin(run.source)} · {run.version}</small>
+      {pending(run) ? <>
+        <span role="status">{progress}</span>
+        {run.canCancel && <button className="button small subtle" disabled={disabled}
+          onClick={() => cancel(run)}>取消生成</button>}
+      </> : <button className="button small subtle" disabled={disabled} onClick={() => request(run.level)}>
+        {run.state === "failed" ? "重试" : "重新生成"}{run.source === "manual" && "（自动获取题面）"} · {nextLabel}
+      </button>}
+    </div>
+    {run.error && <p role={cancelled ? "status" : "alert"} className={cancelled ? "muted" : "notice"}>{run.error}</p>}
+    {(run.state === "failed" || (cancelled && draft)) && <ManualStatement saved={saved} previous={draft}
+      label={nextLabel} disabled={disabled} onSubmit={manual => request(run.level, manual)} />}
+    {run.stale && <p>以下为上次成功结果（{modelLabel(run.resultModel)} · {origin(run.resultSource)}），可能已过期。</p>}
+    {run.result && (run.level ? <>
+      <p className="review-text">{run.result.hint}</p>
+      <p className="review-text"><b>自测</b>　{run.result.question}</p>
+    </> : <Solution key={run.id} result={run.result}/>)}
+    {!pending(run) && !cancelled && <small className="muted">本次耗时 {run.ms===null?"未知":(run.ms/1000).toFixed(1)+" 秒"} · 输入 / 输出 token　{run.metrics.prompt_tokens??"未知"} / {run.metrics.completion_tokens??"未知"}</small>}
+  </div>;
+}
+
 export function Assist({id, position, nextModel}: {id: string; position: number; nextModel: ModelSelection}) {
   const nextLabel = modelLabel(nextModel.name);
-  const [runs, setRuns] = useState<Run[]>([]);
-  const [ready, setReady] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
+  const { runs, savedStatement, disabled, busy, error, request, cancel, refresh } = useAssist(id, position, nextModel.name);
+  const [manualDrafts, setManualDrafts] = useState<Record<number, ManualSections>>({});
   const [show, setShow] = useState(false);
-  const sequence = useRef(0);
-  const read = useCallback(async () => {
-    const current = ++sequence.current;
-    try {
-      const response = await call<{runs:Run[]}>(`/api/assist?id=${encodeURIComponent(id)}&position=${position}`);
-      if (current !== sequence.current) return;
-      setRuns(response.runs);
-      setReady(true);
-      setError("");
-    } catch (e) {
-      if (sequence.current === current) setError((e as Error).message);
-    }
-  },[id,position]);
-  useEffect(() => { void read(); return () => { ++sequence.current; }; },[read]);
-  usePolling(read,1500,!busy && runs.some(pending),false);
-  async function request(level: number) {
-    setBusy(true);
-    setError("");
-    ++sequence.current;
-    try {
-      await call("/api/assist", {id,position,key:crypto.randomUUID(),level,role:level?"hint":"solver",
-        expectedModel:nextModel.name});
-      if (!level) setShow(true);
-      await read();
-    } catch (e) {
-      setError((e as Error).message);
-    } finally { setBusy(false); }
+  function generate(level: number, manual?: ManualSections) {
+    if (manual) setManualDrafts(previous => ({ ...previous, [level]: manual }));
+    if (!level) setShow(true);
+    void request(level, manual);
   }
   const hints = runs.filter(r=>r.level);
   const solver = runs.find(r=>!r.level);
-  const next = [1,2,3].find(n=>!hints.some(h=>h.level===n));
-  const disabled = !ready || busy;
-  function render(run:Run) {
-    return <div className="assist-result" key={run.level}>
-      <div className="action-inline">
-        <strong>{run.level ? run.level+" 级提示" : "完整题解"}</strong>
-        <small className="muted">{modelLabel(run.model)} · {origin(run.source)} · {run.version}</small>
-        {pending(run) ? <span role="status">{run.state==="queued"?"排队中…":"生成中…"}</span> :
-          <button className="button small subtle" disabled={disabled} onClick={()=>void request(run.level)}>
-            {run.error ? "重试" : "重新生成"} · {nextLabel}</button>}
-      </div>
-      {run.error && <p role="alert" className="notice">{run.error}</p>}
-      {run.stale && <p>以下为上次成功结果（{modelLabel(run.resultModel)} · {origin(run.resultSource)}），可能已过期。</p>}
-      {run.result && (run.level ? <>
-        <p className="review-text">{run.result.hint}</p>
-        <p className="review-text"><b>自测</b>　{run.result.question}</p>
-      </> : <Solution key={run.id} result={run.result}/>)}
-      {!pending(run) && <small className="muted">本次耗时 {run.ms===null?"未知":(run.ms/1000).toFixed(1)+" 秒"} · 输入 / 输出 token　{run.metrics.prompt_tokens??"未知"} / {run.metrics.completion_tokens??"未知"}</small>}
-    </div>;
-  }
+  const next = nextHint(hints);
+  const render = (run: Run) => <AssistResult key={run.level} run={run} disabled={disabled} nextLabel={nextLabel}
+    saved={savedStatement} draft={manualDrafts[run.level]} request={generate} cancel={cancel} />;
   return <section className="assist" aria-label="解题辅助">
     <div className="action-inline">
-      {next && <button className="button small" disabled={disabled || hints.some(h=>h.state!=="done")}
-        onClick={()=>void request(next)}>{next===1?"给我提示":"再提示一点"} · {nextLabel}</button>}
-      <button className="button small subtle" disabled={disabled}
-        onClick={()=>solver ? setShow(!show) : void request(0)}>
-        {show && solver ? "收起题解" : "查看完整题解"} · {solver ? modelLabel(solver.model) : nextLabel}</button>
+      {next && <button className="button small" disabled={disabled}
+        onClick={() => generate(next)}>{next===1?"给我提示":"再提示一点"} · {nextLabel}</button>}
+      <button className="button small subtle" disabled={!solver && disabled}
+        onClick={() => solver ? setShow(!show) : generate(0)}>
+        {show && solver ? "收起题解" : solver && pending(solver) ? "查看题解进度" :
+          solver && !solver.result ? "查看题解状态" : "查看完整题解"} · {solver ? modelLabel(solver.model) : nextLabel}</button>
     </div>
-    {error && <div className="notice" role="alert">{error} <button className="button small" onClick={()=>void read()}>刷新进度</button></div>}
+    {error && <div className="notice" role="alert">{error} <button className="button small" disabled={busy}
+      onClick={refresh}>刷新进度</button></div>}
     {hints.map(render)}
     {solver && show && render(solver)}
   </section>;

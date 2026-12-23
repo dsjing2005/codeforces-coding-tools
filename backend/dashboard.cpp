@@ -1,5 +1,6 @@
 #include "dashboard.h"
 #include "practice.h"
+#include "practice_progress.h"
 #include "review_model.h"
 
 #include <set>
@@ -23,7 +24,10 @@ bool validDay(const std::string &day) {
 }
 
 JsonValue records(Database &db, const std::string &type, int limit, int offset = 0,
-                  const std::string &query = "", const std::string &day = "", const std::string &status = "") {
+                  const RecordFilters &filters = {}) {
+    const auto &query = filters.query;
+    const auto &day = filters.day;
+    const auto &status = filters.status;
     if (type == "sessions") {
         return queryJson(db, R"(
             SELECT coalesce(jsonb_agg(jsonb_build_object(
@@ -59,12 +63,13 @@ JsonValue records(Database &db, const std::string &type, int limit, int offset =
         return queryJson(db, R"(
             WITH reviews AS (
                 SELECT i.session_id,i.position,p.contest_id,p.problem_index,p.title,i.reflection,
-                       coalesce(r.state,'notes') AS state,
+                       CASE WHEN freshness.stale THEN 'notes' ELSE coalesce(r.state,'notes') END AS state,
                        CASE WHEN r.state NOT IN ('queued','running') AND latest.reflection=i.reflection
                                  AND (latest.focus_state<>'pending' OR latest.decision->>'status'='diagnosis')
                             THEN latest.focus_state END AS focus_state,
                        greatest(i.reflection_updated_at,r.updated_at,s.recommended_at) AS updated,
-                       CASE WHEN r.state='question' THEN r.result->>'question'
+                       CASE WHEN freshness.stale THEN NULL
+                            WHEN r.state='question' THEN r.result->>'question'
                             WHEN r.state NOT IN ('queued','running') THEN r.result->>'summary' END AS summary
                 FROM practice_items i JOIN practice_sessions s ON s.id=i.session_id
                 JOIN problems p ON p.id=i.problem_id
@@ -73,6 +78,10 @@ JsonValue records(Database &db, const std::string &type, int limit, int offset =
                     SELECT reflection,focus_state,decision FROM practice_review_runs x
                     WHERE x.session_id=i.session_id AND x.position=i.position ORDER BY id DESC LIMIT 1
                 ) latest ON true
+                CROSS JOIN LATERAL (
+                    SELECT r.state IN ('question','diagnosis','insufficient')
+                           AND latest.reflection<>i.reflection AS stale
+                ) freshness
                 WHERE s.profile_id=1 AND (i.reflection ~ '[^[:space:]]' OR r.state IS NOT NULL)
             )
             SELECT coalesce(jsonb_agg(jsonb_build_object(
@@ -83,7 +92,7 @@ JsonValue records(Database &db, const std::string &type, int limit, int offset =
             FROM (
                 SELECT * FROM reviews
                 WHERE ($3::text='' OR strpos(lower(concat(contest_id,problem_index,' ',title,' ',reflection,' ',summary)),lower($3))>0)
-                  AND ($4::text='' OR state=$4 OR ($4='confirm' AND focus_state='pending')
+                  AND ($4::text='' OR state=$4 OR ($4='followup' AND focus_state='confirmed')
                        OR ($4='pending' AND state IN ('queued','running'))
                        OR ($4='unfinished' AND state IN ('failed','cancelled','cloud_unknown','insufficient')))
                 ORDER BY updated DESC,session_id DESC,position LIMIT $1::int OFFSET $2::int
@@ -94,13 +103,15 @@ JsonValue records(Database &db, const std::string &type, int limit, int offset =
     return queryJson(db, R"(
         SELECT coalesce(jsonb_agg(jsonb_build_object('id',cf_submission_id::text,
              'contest',contest,'index',idx,'title',title,'language',programming_language,
-             'verdict',verdict,'at',extract(epoch FROM submitted_at))
+             'verdict',verdict,'at',extract(epoch FROM submitted_at),'hasSource',has_source)
              ORDER BY submitted_at DESC,cf_submission_id DESC),'[]'::jsonb)
         FROM (
-            SELECT x.*,p.title,coalesce(p.contest_id,x.cf_contest_id) AS contest,
+            SELECT x.*,p.title,s.cf_submission_id IS NOT NULL AS has_source,coalesce(p.contest_id,x.cf_contest_id) AS contest,
                    coalesce(p.problem_index,x.cf_problem_index) AS idx
             FROM submissions x LEFT JOIN problems p ON p.id=x.problem_id
+            LEFT JOIN submission_sources s ON s.cf_submission_id=x.cf_submission_id
             WHERE x.profile_id=1
+              AND ($6::text='' OR (s.cf_submission_id IS NOT NULL)=($6='cached'))
               AND ($3::text='' OR strpos(lower(concat(coalesce(p.contest_id,x.cf_contest_id),
                   coalesce(p.problem_index,x.cf_problem_index),' ',p.title,' ',x.cf_submission_id)),lower($3))>0)
               AND x.submitted_at >= coalesce(nullif($4::text,'')::date::timestamp AT TIME ZONE 'Asia/Shanghai', '-infinity')
@@ -112,7 +123,7 @@ JsonValue records(Database &db, const std::string &type, int limit, int offset =
                    OR ($5='skipped' AND x.verdict='SKIPPED'))
             ORDER BY x.submitted_at DESC,x.cf_submission_id DESC LIMIT $1::int OFFSET $2::int
         ) recent
-    )", limit, offset, query, day, status);
+    )", limit, offset, query, day, status, filters.source);
 }
 
 JsonValue backlogPage(Database &db, int limit, int offset, const std::string &query,
@@ -123,14 +134,11 @@ JsonValue backlogPage(Database &db, int limit, int offset, const std::string &qu
     }
     // Check for an AC across the entire history before filtering by catalog metadata.
     auto result = queryJson(db, R"(
-        WITH unsolved AS (
-            SELECT contest,idx,max(problem_id) AS pid,count(*) AS attempts,max(submitted_at) AS last_attempt,
-                   (array_agg(verdict ORDER BY submitted_at DESC,cf_submission_id DESC))[1] AS verdict
-            FROM learning_attempts GROUP BY contest,idx HAVING NOT bool_or(ac)
-        ), matched AS (
-            SELECT u.*,p.title,p.rating,p.tags
-            FROM unsolved u LEFT JOIN problems p ON p.id=u.pid
-            WHERE ($3::text='' OR strpos(lower(concat(contest,idx,' ',p.title)),lower($3))>0)
+        WITH matched AS (
+            SELECT u.contest,u.idx,u.attempts,u.last_attempt,u.verdict,p.title,p.rating,p.tags
+            FROM learning_outcomes u LEFT JOIN problems p ON p.id=u.pid
+            WHERE u.solved IS NULL
+              AND ($3::text='' OR strpos(lower(concat(contest,idx,' ',p.title)),lower($3))>0)
               AND ($4::text='' OR $4=ANY(p.tags))
         )
         SELECT jsonb_build_object('type','backlog','total',count(*),'entries',ARRAY(
@@ -150,20 +158,19 @@ JsonValue backlogPage(Database &db, int limit, int offset, const std::string &qu
 
 }  // namespace
 
-JsonValue recordPage(Database &db, const std::string &type, int page, const std::string &query,
-                     const std::string &day, const std::string &status,
-                     const std::string &topic, const std::string &sort) {
-    static const std::set<std::string> reviewFilters = {"notes","diagnosis","question","confirm","pending","unfinished"};
+JsonValue recordPage(Database &db, const std::string &type, int page, const RecordFilters &filter) {
+    static const std::set<std::string> reviewFilters = {"notes","diagnosis","question","followup","pending","unfinished"};
     static const std::set<std::string> submissionFilters = {"ac","failed","pending","skipped"};
     const auto &filters = type == "reviews" ? reviewFilters : submissionFilters;
-    if (query.size() > 400 || query.find('\0') != std::string::npos ||
-        (!day.empty() && !validDay(day)) ||
-        (!status.empty() && !filters.count(status))) {
+    if (filter.query.size() > 400 || filter.query.find('\0') != std::string::npos ||
+        (!filter.day.empty() && !validDay(filter.day)) ||
+        (!filter.source.empty() && (type != "submissions" || (filter.source != "cached" && filter.source != "missing"))) ||
+        (!filter.status.empty() && !filters.count(filter.status))) {
         throw ApiError(400, "无效的筛选条件");
     }
     constexpr int pageSize = 20;
-    if (type == "backlog") return backlogPage(db, pageSize, (page - 1) * pageSize, query, topic, sort);
-    auto entries = records(db, type, pageSize + 1, (page - 1) * pageSize, query, day, status);
+    if (type == "backlog") return backlogPage(db, pageSize, (page - 1) * pageSize, filter.query, filter.topic, filter.sort);
+    auto entries = records(db, type, pageSize + 1, (page - 1) * pageSize, filter);
     JsonValue result;
     result["type"] = type;
     result["more"] = entries.size() > pageSize;

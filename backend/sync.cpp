@@ -1,19 +1,13 @@
 #include "sync.h"
-#include "problem_statement.h"
-#include "practice.h"
+#include "practice_progress.h"
+#include "codeforces_client.h"
+#include "submission_store.h"
+#include "cf_handle.h"
 
 #include <algorithm>
-#include <cctype>
-#include <thread>
 #include <vector>
-#include <drogon/utils/Utilities.h>
 
 namespace {
-
-bool sameHandle(const std::string &a, const std::string &b) {
-    return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(),
-        [](unsigned char x, unsigned char y) { return std::tolower(x) == std::tolower(y); });
-}
 
 void markSuccess(Database &db, const std::string &name) {
     db.execSqlSync(R"(
@@ -82,10 +76,7 @@ JsonValue contestEntries(const JsonValue &result) {
 
 }  // namespace
 
-SyncRunner::SyncRunner(Database &db, trantor::EventLoop *loop, const std::string &origin)
-    : db_(db), api_(drogon::HttpClient::newHttpClient(origin, loop)),
-      contestApi_(drogon::HttpClient::newHttpClient(origin, loop)),
-      statementApi_(drogon::HttpClient::newHttpClient(origin, loop)) {}
+SyncRunner::SyncRunner(Database &db, CodeforcesClient &client) : db_(db), client_(client) {}
 
 void SyncRunner::recover() {
     worker_.runTaskInQueue([this] {
@@ -166,7 +157,7 @@ JsonValue SyncRunner::contests(bool refresh) {
 void SyncRunner::refreshContests() {
     using namespace std::chrono;
     try {
-        auto entries = contestEntries(get(contestApi_, "contest.list?gym=false"));
+        auto entries = contestEntries(client_.contests());
         const std::lock_guard<std::mutex> lock(mutex_);
         contestEntries_ = std::move(entries);
         contestUpdatedAt_ = duration_cast<seconds>(system_clock::now().time_since_epoch()).count();
@@ -181,78 +172,12 @@ void SyncRunner::refreshContests() {
     }
 }
 
-std::pair<drogon::ReqResult, drogon::HttpResponsePtr> SyncRunner::requestGet(
-    const drogon::HttpClientPtr &client, const std::string &path, const char *accept, double timeout,
-    const SourceCredentials *credentials) {
-    using namespace std::chrono;
-    auto request = drogon::HttpRequest::newHttpRequest();
-    request->addHeader("User-Agent", "Codeforces-Practice-Guide/0.1");
-    request->addHeader("Accept", accept);
-    // Share one rate limit across connections without waiting for a slow response under the lock.
-    {
-        const std::lock_guard<std::mutex> lock(apiMutex_);
-        std::this_thread::sleep_until(lastRequest_ + seconds(2));
-        const std::string apiPrefix = "/api/";
-        request->setPath(credentials ? apiPrefix + signedSourceRequest(path.substr(apiPrefix.size()), *credentials) : path);
-        lastRequest_ = steady_clock::now();
-    }
-    return client->sendRequest(request, timeout);
-}
-
-JsonValue SyncRunner::problemStatement(std::int64_t problem, std::int64_t contest, const std::string &index) {
-    const auto existing = queryJson(db_, "SELECT sections FROM problem_statement_cache WHERE problem_id=$1", problem);
-    if (!existing.isNull()) return existing;
-    if (contest <= 0 || index.empty() || index.find_first_not_of(
-        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789") != std::string::npos) return {};
-
-    const auto path = "/problemset/problem/" + std::to_string(contest) + "/" + index + "?locale=en";
-    const auto [result, response] = requestGet(statementApi_, path, "text/html", 8);
-    if (result != drogon::ReqResult::Ok || !response || response->statusCode() != drogon::k200OK ||
-        response->body().size() > 2 * 1024 * 1024) return {};
-    auto statement = parseProblemStatement(response->body());
-    if (!statement.isNull()) {
-        statement["url"] = "https://codeforces.com" + path;
-        db_.execSqlSync(R"(
-            INSERT INTO problem_statement_cache(problem_id,sections) VALUES($1,$2::jsonb)
-            ON CONFLICT(problem_id) DO NOTHING
-        )", problem, encodeJson(statement));
-    }
-    return statement;
-}
-
-JsonValue SyncRunner::get(const drogon::HttpClientPtr &client, const std::string &path,
-                          const SourceCredentials *credentials) {
-    using namespace std::chrono;
-    std::string error;
-    for (int attempt = 0; attempt < 3; ++attempt) {
-        if (attempt > 0) {
-            std::this_thread::sleep_for(seconds(1 << attempt));
-        }
-        const auto [result, response] = requestGet(client, "/api/" + path, "application/json", 18, credentials);
-        if (result != drogon::ReqResult::Ok || !response) {
-            error = "Codeforces 请求未完成（连接错误 " + std::to_string(static_cast<int>(result)) + "）";
-            continue;
-        }
-        const auto status = static_cast<int>(response->statusCode());
-        const auto body = response->getJsonObject();
-        if (status < 400 && body && (*body)["status"].asString() == "OK") {
-            return (*body)["result"];
-        }
-        error = body ? body->get("comment", "Codeforces 返回错误").asString() :
-                       "Codeforces 返回 HTTP " + std::to_string(status);
-        if (status != 429 && status < 500 && error.find("limit") == std::string::npos) {
-            throw std::runtime_error(credentials ?
-                "Codeforces 拒绝了源码请求，请确认 API Key 和 Secret 属于绑定的账号" : error);
-        }
-    }
-    throw std::runtime_error(credentials ? "Codeforces 源码同步暂时失败，可再次尝试" : error);
-}
-
 void SyncRunner::scope(const std::string &name, const std::function<void()> &work) {
     db_.execSqlSync(R"(
         INSERT INTO sync_states(profile_id,scope,status,started_at)
         VALUES(1,$1,'running',clock_timestamp()) ON CONFLICT(profile_id,scope)
-        DO UPDATE SET status='running',started_at=excluded.started_at,last_error=NULL
+        DO UPDATE SET status='running',started_at=excluded.started_at,last_error=NULL,
+            checkpoint=sync_states.checkpoint - 'repair'
     )", name);
     try {
         work();
@@ -280,37 +205,36 @@ void SyncRunner::run(const std::string &requested, bool full) {
         throw ApiError(409, "请先绑定 Codeforces handle");
     }
     if (existing.empty()) {
-        const auto info = get(api_, "user.info?handles=" + handle);
-        handle = info[0]["handle"].asString();
+        const auto info = client_.profile(handle);
+        handle = info["handle"].asString();
         transact(db_, [&](Database &tx) {
             tx.execSqlSync(R"(
                 INSERT INTO profiles(handle,rating,max_rating,coverage_anchor)
                 SELECT x.handle,x.rating,x."maxRating",(CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Shanghai')::date
                 FROM jsonb_to_record($1::jsonb) x(handle text,rating integer,"maxRating" integer)
-            )", encodeJson(info[0]));
+            )", encodeJson(info));
             markSuccess(tx, "profile");
             return true;
         });
     } else if (full) {
         scope("profile", [&] {
-            const auto info = get(api_, "user.info?handles=" + handle);
+            const auto info = client_.profile(handle);
             db_.execSqlSync(R"(
                 UPDATE profiles p SET handle=x.handle,rating=x.rating,max_rating=x."maxRating"
                 FROM jsonb_to_record($1::jsonb) x(handle text,rating integer,"maxRating" integer)
                 WHERE p.id=1
-            )", encodeJson(info[0]));
-            handle = info[0]["handle"].asString();
+            )", encodeJson(info));
+            handle = info["handle"].asString();
         });
     } else if (db_.execSqlSync(R"(
-        SELECT 1 FROM practice_sessions WHERE profile_id=1 AND
-            (ended_at IS NULL OR ended_at>CURRENT_TIMESTAMP-INTERVAL '10 minutes') LIMIT 1
+        SELECT 1 FROM practice_sync_due WHERE profile_id=1 LIMIT 1
     )").empty()) {
         return;
     }
 
     if (full) {
         scope("rating", [&] {
-            const auto history = get(api_, "user.rating?handle=" + handle);
+            const auto history = client_.ratings(handle);
             db_.execSqlSync(R"(
                 INSERT INTO rating_changes(profile_id,contest_id,contest_name,rank,old_rating,new_rating,updated_at)
                 SELECT 1,x."contestId",x."contestName",x.rank,x."oldRating",x."newRating",
@@ -329,14 +253,11 @@ void SyncRunner::run(const std::string &requested, bool full) {
           AND last_success_at>CURRENT_TIMESTAMP-INTERVAL '24 hours'
     )").empty()) {
         scope("catalog", [&] {
-            const auto catalog = get(api_, "problemset.problems")["problems"];
-            if (!catalog.isArray() || catalog.empty()) {
-                throw std::runtime_error("Codeforces 题库返回空数据");
-            }
+            const auto catalog = client_.problems();
             transact(db_, [&](Database &tx) {
-                tx.execSqlSync("SELECT id FROM profiles WHERE id=1 FOR UPDATE");
+                lockPracticeProfile(tx);
                 tx.execSqlSync("UPDATE problems SET in_catalog=false WHERE in_catalog");
-                tx.execSqlSync(R"(
+                const auto imported = tx.execSqlSync(R"(
                     INSERT INTO problems(contest_id,problem_index,title,rating,tags,in_catalog)
                     SELECT DISTINCT ON (x."contestId",x.index) x."contestId",x.index,x.name,x.rating,
                            ARRAY(SELECT DISTINCT unnest(x.tags)),true
@@ -346,6 +267,8 @@ void SyncRunner::run(const std::string &requested, bool full) {
                     ON CONFLICT (contest_id,problem_index) DO UPDATE
                     SET title=excluded.title,rating=excluded.rating,tags=excluded.tags,in_catalog=true
                 )", encodeJson(catalog));
+                if (imported.affectedRows() == 0)
+                    throw std::runtime_error("Codeforces 未返回有效题目，已保留原题库");
                 tx.execSqlSync(R"(
                     UPDATE submissions x SET problem_id=p.id FROM problems p
                     WHERE x.problem_id IS NULL AND x.cf_contest_id=p.contest_id AND x.cf_problem_index=p.problem_index
@@ -359,146 +282,11 @@ void SyncRunner::run(const std::string &requested, bool full) {
     if (sourceAuthorizationConfigured(db_)) {
         scope("sources", [&] {
             const auto credentials = sourceCredentials(db_);
-            submissions(handle, &credentials, full);
+            syncSubmissions(db_, client_, handle, &credentials, full);
             importedWithSources = true;
         });
     }
     if (!importedWithSources) {
-        scope("submissions", [&] { submissions(handle); });
-    }
-}
-
-void SyncRunner::saveSubmissions(const JsonValue &page, const JsonValue &checkpoint, bool finish,
-                                 const std::string &scopeName, const std::string &sourceOwner) {
-    auto metadata = page;
-    JsonValue sources(Json::arrayValue);
-    for (auto &entry : metadata) {
-        JsonValue source;
-        JsonValue sourceCode;
-        JsonValue sourceBase64;
-        entry.removeMember("source", &source);
-        entry.removeMember("sourceCode", &sourceCode);
-        entry.removeMember("sourceBase64", &sourceBase64);
-        const auto &members = static_cast<const JsonValue &>(entry)["author"]["members"];
-        if (sourceOwner.empty() || !members.isArray()) continue;
-        const bool owned = std::any_of(members.begin(), members.end(), [&](const JsonValue &member) {
-            return sameHandle(member["handle"].asString(), sourceOwner);
-        });
-        if (!owned) continue;
-        const auto raw = sourceCode.isString() && !sourceCode.asString().empty() ? sourceCode.asString()
-            : source.isString() && !source.asString().empty() ? source.asString()
-            : sourceBase64.isString() ? drogon::utils::base64Decode(sourceBase64.asString()) : std::string();
-        if (!raw.empty()) {
-            JsonValue record(Json::objectValue);
-            record["id"] = entry["id"];
-            record["code"] = drogon::utils::base64Encode(raw);
-            sources.append(std::move(record));
-        }
-    }
-    transact(db_, [&](Database &tx) {
-        tx.execSqlSync("SELECT id FROM profiles WHERE id=1 FOR UPDATE");
-        tx.execSqlSync(R"(
-            INSERT INTO submissions(cf_submission_id,profile_id,cf_contest_id,cf_problem_index,
-                                    cf_problemset_name,problem_id,submitted_at,programming_language,verdict)
-            SELECT DISTINCT ON (x.id) x.id,1,(x.problem->>'contestId')::bigint,x.problem->>'index',
-                   x.problem->>'problemsetName',p.id,to_timestamp(x."creationTimeSeconds"),
-                   x."programmingLanguage",x.verdict
-            FROM jsonb_to_recordset($1::jsonb) AS x(id bigint,problem jsonb,
-                    "creationTimeSeconds" bigint,"programmingLanguage" text,verdict text)
-            LEFT JOIN problems p ON p.contest_id=(x.problem->>'contestId')::bigint
-                                AND p.problem_index=x.problem->>'index'
-            ON CONFLICT (cf_submission_id) DO UPDATE
-            SET verdict=excluded.verdict,problem_id=coalesce(excluded.problem_id,submissions.problem_id)
-        )", encodeJson(metadata));
-        if (!sources.empty()) {
-            tx.execSqlSync(R"(
-                INSERT INTO submission_sources(cf_submission_id,source_bytes)
-                SELECT DISTINCT ON (x.id) x.id,decode(x.code,'base64')
-                FROM jsonb_to_recordset($1::jsonb) AS x(id bigint,code text)
-                JOIN submissions s ON s.cf_submission_id=x.id AND s.profile_id=1
-                ON CONFLICT (cf_submission_id) DO NOTHING
-            )", encodeJson(sources));
-        }
-        applyPracticeResults(tx);
-        tx.execSqlSync(R"(
-            UPDATE sync_states SET checkpoint=$1::jsonb,
-                status=CASE WHEN $2::boolean THEN 'ready' ELSE status END,
-                last_success_at=CASE WHEN $2::boolean THEN clock_timestamp() ELSE last_success_at END
-            WHERE profile_id=1 AND scope=$3
-        )", encodeJson(checkpoint), finish ? "true" : "false", scopeName);
-        if (finish && scopeName == "sources") {
-            tx.execSqlSync(R"(
-                INSERT INTO sync_states(profile_id,scope,status,checkpoint,last_success_at)
-                VALUES(1,'submissions','ready',$1::jsonb,clock_timestamp())
-                ON CONFLICT(profile_id,scope) DO UPDATE SET status='ready',checkpoint=excluded.checkpoint,
-                    last_success_at=excluded.last_success_at,last_error=NULL
-            )", encodeJson(checkpoint));
-        }
-        return true;
-    });
-}
-
-void SyncRunner::submissions(const std::string &handle, const SourceCredentials *credentials,
-                             bool retryMissingSources) {
-    const std::string scopeName = credentials ? "sources" : "submissions";
-    const std::string owner = credentials ? handle : "";
-    const unsigned pageSize = credentials ? 100 : 500;
-    const int advance = static_cast<int>(pageSize * 9 / 10);
-    auto checkpoint = queryJson(db_, R"(
-        SELECT checkpoint FROM sync_states WHERE profile_id=1 AND scope=$1
-    )", scopeName);
-    const auto page = [&](int offset) {
-        auto entries = get(api_, "user.status?handle=" + handle + "&from=" + std::to_string(offset) +
-            "&count=" + std::to_string(pageSize), credentials);
-        if (!entries.isArray()) {
-            throw std::runtime_error("Codeforces 提交记录格式有误");
-        }
-        return entries;
-    };
-    if (!checkpoint.get("complete", false).asBool() && !checkpoint.get("catchUp", false).asBool()) {
-        for (int offset = checkpoint.get("offset", 1).asInt();;) {
-            auto entries = page(offset);
-            if (offset == 1) {
-                checkpoint["initialHead"] = entries.empty() ? JsonValue(Json::Int64(0)) : entries[0]["id"];
-            }
-            if (entries.size() < pageSize) {
-                checkpoint["catchUp"] = true;
-                saveSubmissions(entries, checkpoint, false, scopeName, owner);
-                break;
-            }
-            offset += advance;
-            checkpoint["offset"] = offset;
-            saveSubmissions(entries, checkpoint, false, scopeName, owner);
-        }
-    }
-
-    const auto previous = checkpoint.get("complete", false).asBool()
-        ? checkpoint.get("watermark", 0).asInt64() : checkpoint.get("initialHead", 0).asInt64();
-    const auto pending = db_.execSqlSync(R"(
-        SELECT min(x.cf_submission_id) FROM submissions x
-        WHERE x.profile_id=1 AND (x.verdict IS NULL OR x.verdict='TESTING' OR ($1::boolean AND NOT EXISTS (
-            SELECT 1 FROM submission_sources s WHERE s.cf_submission_id=x.cf_submission_id
-        )))
-    )", retryMissingSources ? "true" : "false")[0][0];
-    const auto floor = previous > 0 && !pending.isNull()
-        ? std::min(previous, pending.as<Json::Int64>()) : previous;
-    JsonValue newest(Json::Int64(0));
-    for (int offset = 1;; offset += advance) {
-        auto entries = page(offset);
-        if (offset == 1 && !entries.empty()) {
-            newest = entries[0]["id"];
-        }
-        const bool reached = entries.size() < pageSize || (floor > 0 &&
-            std::any_of(entries.begin(), entries.end(), [&](const JsonValue &entry) {
-                return entry["id"].asInt64() <= floor;
-            }));
-        if (reached) {
-            JsonValue complete(Json::objectValue);
-            complete["complete"] = true;
-            complete["watermark"] = newest;
-            saveSubmissions(entries, complete, true, scopeName, owner);
-            return;
-        }
-        saveSubmissions(entries, checkpoint, false, scopeName, owner);
+        scope("submissions", [&] { syncSubmissions(db_, client_, handle); });
     }
 }

@@ -1,6 +1,6 @@
 #pragma once
 
-#include "common.h"
+#include "model_message.h"
 
 #include <functional>
 #include <memory>
@@ -9,12 +9,6 @@
 
 inline constexpr auto localReviewModel = "qwen-feedback";
 inline constexpr auto deepSeekReviewModel = "deepseek-flash";
-
-struct ReviewPrompt {
-    std::string instructions;
-    std::string material;
-    JsonValue schema;
-};
 
 class LocalModelProcess;
 

@@ -94,18 +94,7 @@ SELECT m.contest_id,m.problem_index,array_agg(DISTINCT s.topic) AS topics,
 FROM problem_skills m JOIN practice_skills s USING (skill_key)
 GROUP BY m.contest_id,m.problem_index;
 
-CREATE OR REPLACE FUNCTION practice_primary_topic(tags text[], marked_topics text[])
-RETURNS text LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
-    SELECT topic
-    -- Prefer explicit marks among official tags, then specific techniques over general tags.
-    FROM unnest(ARRAY['trees','divide and conquer','geometry','games','bitmasks',
-        'dp','graphs','dfs and similar','binary search','two pointers','data structures',
-        'strings','number theory','combinatorics','constructive algorithms','greedy',
-        'sortings','brute force','math','implementation']) WITH ORDINALITY AS priority(topic,rank)
-    WHERE topic=ANY(tags)
-    ORDER BY coalesce(topic=ANY(marked_topics),false) DESC,rank
-    LIMIT 1
-$$;
+\ir sql/practice_topics.sql
 
 CREATE TABLE IF NOT EXISTS submissions (
     cf_submission_id bigint PRIMARY KEY,
@@ -243,6 +232,17 @@ CREATE TABLE IF NOT EXISTS problem_statement_cache (
     sections jsonb NOT NULL CHECK (jsonb_typeof(sections) = 'object')
 );
 
+-- Failures never replace official content or manual notes.
+CREATE TABLE IF NOT EXISTS problem_statement_failures (
+    problem_id bigint PRIMARY KEY REFERENCES problems (id) ON DELETE CASCADE,
+    reason text NOT NULL,
+    http_status integer,
+    attempted_at timestamptz NOT NULL,
+    retry_after timestamptz NOT NULL
+);
+-- A verified alternate copy lives only until the official page is recovered.
+ALTER TABLE problem_statement_failures ADD COLUMN IF NOT EXISTS fallback jsonb;
+
 CREATE TABLE IF NOT EXISTS practice_assist_runs (
     id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     session_id bigint NOT NULL,
@@ -267,6 +267,9 @@ CREATE TABLE IF NOT EXISTS practice_assist_runs (
     UNIQUE (session_id,position,request_key)
 );
 ALTER TABLE practice_assist_runs ADD COLUMN IF NOT EXISTS cloud_sent_at timestamptz;
+ALTER TABLE practice_assist_runs DROP CONSTRAINT IF EXISTS practice_assist_runs_state_check;
+ALTER TABLE practice_assist_runs ADD CONSTRAINT practice_assist_runs_state_check
+    CHECK (state IN ('queued','running','done','failed','cancelled'));
 CREATE UNIQUE INDEX IF NOT EXISTS assist_active ON practice_assist_runs(session_id,position,level)
     WHERE state IN ('queued','running');
 CREATE INDEX IF NOT EXISTS assist_recent ON practice_assist_runs(session_id,position,level,id DESC);
@@ -293,10 +296,7 @@ ALTER TABLE practice_reviews DROP CONSTRAINT IF EXISTS practice_reviews_state_ch
 ALTER TABLE practice_reviews ADD CONSTRAINT practice_reviews_state_check
     CHECK (state IN ('queued','running','diagnosis','question','insufficient','failed','cancelled','cloud_unknown'));
 
--- Model-less pending work predates durable routing. Resuming it locally cannot incur a cloud charge.
-UPDATE practice_reviews SET model_source='local',model_name='qwen-feedback'
-WHERE state IN ('queued','running') AND (model_source IS NULL OR model_name IS NULL)
-  AND cloud_sent_at IS NULL;
+\ir sql/review_queue.sql
 
 CREATE TABLE IF NOT EXISTS practice_review_runs (
     id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -313,10 +313,10 @@ ALTER TABLE practice_review_runs
     ADD COLUMN IF NOT EXISTS model_source text CHECK (model_source IN ('local','deepseek')),
     ADD COLUMN IF NOT EXISTS model_name text;
 
--- Null preserves the scheduling behavior of diagnoses made before confirmation.
--- Keep the model decision intact even when the learner chooses a different skill.
+-- 'confirmed' is an active target. Keep the source distinct from legacy user choices.
 ALTER TABLE practice_review_runs
     ADD COLUMN IF NOT EXISTS focus_state text CHECK (focus_state IN ('pending','confirmed','dismissed')),
+    ADD COLUMN IF NOT EXISTS automatic_focus boolean NOT NULL DEFAULT false,
     ADD COLUMN IF NOT EXISTS focus_revision integer NOT NULL DEFAULT 0,
     ADD COLUMN IF NOT EXISTS focus_updated_at timestamptz;
 
@@ -349,7 +349,8 @@ CREATE INDEX IF NOT EXISTS diagnostic_memory_by_issue
 -- The learner's final choice can differ from both the model and the local suggestion.
 CREATE OR REPLACE VIEW diagnostic_choices AS
 SELECT m.run_id,m.profile_id,m.problem_id,m.topic,m.skill_key,k.label AS skill_label,
-       CASE WHEN r.focus_state IS NULL THEN 'legacy'
+       CASE WHEN r.automatic_focus THEN 'automatic'
+            WHEN r.focus_state IS NULL THEN 'legacy'
             WHEN r.decision->>'status'='insufficient' THEN 'manual'
             WHEN m.skill_key=r.decision->>'suggestedSkill' THEN 'suggested'
             WHEN m.topic IS DISTINCT FROM r.decision->>'topic' THEN 'changed'
@@ -386,48 +387,41 @@ CREATE UNIQUE INDEX IF NOT EXISTS practice_timer_segments_one_open
 CREATE INDEX IF NOT EXISTS practice_timer_segments_by_item
     ON practice_timer_segments (session_id, item_position, started_at);
 
+\ir sql/practice_attempts.sql
+
 CREATE OR REPLACE VIEW practice_progress AS
 SELECT i.session_id, i.position, i.problem_id, i.recommended_rating,
        i.recommended_tags, i.feedback, i.feedback_at, s.profile_id, s.period_start,
-       s.recommended_at, s.ended_at, accepted.submitted_at AS accepted_at,
+       s.recommended_at, s.ended_at, attempts.accepted_at,
        attempts.total, attempts.settled, attempts.last_attempt_at,
        timer.elapsed_seconds,
-       s.ended_at IS NULL AND accepted.submitted_at IS NULL
+       s.ended_at IS NULL AND attempts.accepted_at IS NULL
            AND i.skipped_at IS NULL AND timer.is_running AS is_running,
        i.reflection, i.skipped_at, i.reminder_ack_at, i.focus_topic, i.focus_skill, i.coverage_topic,
-       i.focus_diagnosis_run_id
+       i.focus_diagnosis_run_id, attempts.pending
 FROM practice_items i
 JOIN practice_sessions s ON s.id = i.session_id
-LEFT JOIN LATERAL (
-    SELECT x.submitted_at, x.cf_submission_id
-    FROM submissions x
-    WHERE x.profile_id = s.profile_id AND x.problem_id = i.problem_id
-      AND x.verdict = 'OK'
-      AND x.submitted_at > date_trunc('second', s.recommended_at)
-      AND x.submitted_at <= COALESCE(s.ended_at, statement_timestamp())
-    ORDER BY x.submitted_at, x.cf_submission_id
-    LIMIT 1
-) accepted ON true
-CROSS JOIN LATERAL (
-    SELECT count(*) AS total,
-           count(*) FILTER (WHERE x.verdict NOT IN ('TESTING','SKIPPED')) AS settled,
-           max(x.submitted_at) FILTER (WHERE x.verdict NOT IN ('TESTING','SKIPPED')) AS last_attempt_at
-    FROM submissions x
-    WHERE x.profile_id = s.profile_id AND x.problem_id = i.problem_id
-      AND x.submitted_at > date_trunc('second', s.recommended_at)
-      AND x.submitted_at <= COALESCE(s.ended_at, statement_timestamp())
-      AND (accepted.cf_submission_id IS NULL OR
-           (x.submitted_at, x.cf_submission_id) <=
-           (accepted.submitted_at, accepted.cf_submission_id))
-) attempts
+CROSS JOIN LATERAL practice_attempt_summary(s.profile_id,i.problem_id,s.recommended_at,
+                                            coalesce(s.ended_at,statement_timestamp())) attempts
 CROSS JOIN LATERAL (
     SELECT floor(COALESCE(sum(GREATEST(0, EXTRACT(EPOCH FROM
-               LEAST(t.stopped_at, accepted.submitted_at, s.ended_at, statement_timestamp())
+               LEAST(t.stopped_at, attempts.accepted_at, s.ended_at, statement_timestamp())
                - t.started_at))), 0))::bigint AS elapsed_seconds,
            COALESCE(bool_or(t.stopped_at IS NULL), false) AS is_running
     FROM practice_timer_segments t
     WHERE t.session_id = i.session_id AND t.item_position = i.position
 ) timer;
+
+-- Keep polling for late verdicts on this group's submissions, but bound the
+-- extra work if Codeforces never provides a final verdict.
+CREATE OR REPLACE VIEW practice_sync_due AS
+SELECT s.profile_id,s.id AS session_id
+FROM practice_sessions s
+WHERE s.ended_at IS NULL OR s.ended_at>CURRENT_TIMESTAMP-INTERVAL '10 minutes'
+   OR (s.ended_at>CURRENT_TIMESTAMP-INTERVAL '1 hour' AND EXISTS (
+       SELECT 1 FROM practice_progress i
+       WHERE i.session_id=s.id AND i.pending>0
+   ));
 
 -- Group results and timers stop at ended_at. A follow-up can still be solved later.
 -- Each submission belongs to only one targeted assignment of a given problem.
@@ -446,39 +440,52 @@ WITH targeted AS (
     WHERE i.focus_topic IS NOT NULL OR i.focus_diagnosis_run_id IS NOT NULL
        OR (i.position=1 AND s.recommendation->'reinforcement'->>'topic' IS NOT NULL)
 )
-SELECT t.*,a.accepted_at,a.attempts,
-       coalesce(a.accepted_at,t.skipped_at,a.last_attempt_at) AS outcome_at,
+SELECT t.*,a.accepted_at,a.settled AS attempts,
+       coalesce(a.accepted_at,t.skipped_at,a.last_activity_at) AS outcome_at,
        CASE WHEN a.accepted_at IS NOT NULL THEN 'accepted'
-            WHEN a.judging THEN 'judging'
+            WHEN a.pending>0 THEN 'judging'
             WHEN t.skipped_at IS NOT NULL THEN 'skipped'
-            WHEN a.attempts>=3 THEN 'blocked'
-            WHEN a.attempts>0 THEN 'attempted' ELSE 'assigned' END AS outcome
+            WHEN a.settled>=3 THEN 'blocked'
+            WHEN a.settled>0 THEN 'attempted' ELSE 'assigned' END AS outcome,
+       a.pending
 FROM targeted t
-CROSS JOIN LATERAL (
-    SELECT min(x.submitted_at) FILTER (WHERE x.verdict='OK') AS accepted_at,
-           max(x.submitted_at) AS last_attempt_at,
-           bool_or(x.verdict IS NULL OR x.verdict='TESTING') AS judging,
-           coalesce(array_position(array_agg(x.verdict ORDER BY x.submitted_at,x.cf_submission_id)
-                        FILTER (WHERE x.verdict<>'TESTING'),'OK'),count(*) FILTER (WHERE x.verdict<>'TESTING')) AS attempts
-    FROM submissions x
-    WHERE x.profile_id=t.profile_id AND x.problem_id=t.problem_id
-      AND x.verdict IS DISTINCT FROM 'SKIPPED'
-      AND x.submitted_at>date_trunc('second',t.recommended_at)
-      AND x.submitted_at<=least(date_trunc('second',t.next_assignment),statement_timestamp())
-) a;
+CROSS JOIN LATERAL practice_attempt_summary(t.profile_id,t.problem_id,t.recommended_at,
+    least(date_trunc('second',t.next_assignment),statement_timestamp())) a;
 
 CREATE OR REPLACE VIEW diagnostic_variants AS
 SELECT m.run_id, m.profile_id, m.problem_id AS origin_problem_id, m.topic, m.skill_key,
        CASE WHEN m.skill_key IS NULL THEN m.issue_key END AS topic_issue,
        v.session_id, v.position, v.problem_id AS variant_problem_id, v.focus_skill, v.recommended_at,
-       v.outcome_at,v.outcome,v.recommended_rating,v.attempts
+       v.outcome_at,v.outcome,v.recommended_rating,v.attempts,v.pending
 FROM practice_follow_ups v JOIN diagnostic_memory m ON m.run_id=v.focus_diagnosis_run_id AND m.profile_id=v.profile_id;
+
+-- Single eligibility rule for the model shortlist, previews, actual groups and coverage.
+-- SKIPPED is not a user attempt. An unsettled verdict excludes the whole problem.
+CREATE OR REPLACE FUNCTION practice_pool(who integer, period_date date, wanted text[], lo integer, hi integer)
+RETURNS TABLE(id bigint, contest_id bigint, problem_index text, title text, rating integer,
+              tags text[], tried boolean, repeated boolean, last_recommended bigint)
+LANGUAGE sql STABLE AS $$
+    SELECT p.id,p.contest_id,p.problem_index,p.title,p.rating,p.tags,
+           EXISTS (SELECT 1 FROM submissions x WHERE x.profile_id=who AND x.problem_id=p.id
+                   AND x.verdict IS DISTINCT FROM 'SKIPPED'),
+           coalesce(r.repeated,false),coalesce(r.last_recommended,0)
+    FROM problems p LEFT JOIN (
+        SELECT i.problem_id,bool_or(s.period_start=period_date) AS repeated,
+               floor(extract(epoch FROM max(s.recommended_at)))::bigint AS last_recommended
+        FROM practice_items i JOIN practice_sessions s ON s.id=i.session_id
+        WHERE s.profile_id=who GROUP BY i.problem_id
+    ) r ON r.problem_id=p.id
+    WHERE p.in_catalog AND p.rating BETWEEN greatest(lo,800) AND hi AND p.tags && wanted
+      AND NOT EXISTS (SELECT 1 FROM submissions x WHERE x.profile_id=who AND x.problem_id=p.id
+                      AND (x.verdict IS NULL OR x.verdict IN ('OK','TESTING')))
+$$;
 
 CREATE OR REPLACE VIEW diagnostic_follow_ups AS
 WITH all_diagnoses AS (
     SELECT m.run_id,m.profile_id,m.problem_id,m.topic,m.issue_key,m.skill_key,
            CASE WHEN m.skill_key IS NULL THEN m.issue_key END AS topic_issue,
            r.session_id,r.position,coalesce(r.focus_updated_at,r.completed_at) AS completed_at,
+           c.state IN ('queued','running') AS reviewing,
            (c.state IN ('diagnosis','queued','running','failed','cancelled','cloud_unknown')
                OR (c.state='insufficient' AND r.focus_state='confirmed'))
                AND (r.focus_state IS NULL OR r.focus_state='confirmed')
@@ -516,7 +523,7 @@ WITH all_diagnoses AS (
     -- A late result can change the round total, but an older assignment must
     -- not overwrite the difficulty signal from a more recent exercise.
     SELECT DISTINCT ON (owner) owner,variant_problem_id,session_id,position,recommended_rating,
-           attempts,outcome,outcome_at,focus_skill,recommended_at,
+           attempts,pending,outcome,outcome_at,focus_skill,recommended_at,
            lead(outcome) OVER (PARTITION BY owner ORDER BY recommended_at DESC,session_id DESC,position DESC)
                AS previous_outcome
     FROM variants WHERE greatest(recommended_at,outcome_at)>=started_at
@@ -543,6 +550,7 @@ SELECT d.run_id,d.profile_id,d.problem_id,d.topic,d.issue_key,d.skill_key,d.topi
        coalesce(history.round_accepted,0) AS round_accepted,
        CASE WHEN NOT d.is_current THEN 'inactive'
             WHEN d.run_id<>d.owner THEN 'superseded'
+            WHEN d.reviewing THEN 'reviewing'
             WHEN history.round_accepted>=2 THEN 'complete'
             WHEN greatest(d.completed_at,history.last_activity)<CURRENT_TIMESTAMP-INTERVAL '14 days' THEN 'expired'
             WHEN history.pending THEN 'pending'
@@ -561,7 +569,8 @@ SELECT d.run_id,d.profile_id,d.problem_id,d.topic,d.issue_key,d.skill_key,d.topi
        f.position AS feedback_position,f.recommended_rating AS feedback_rating,
        f.attempts AS feedback_attempts,f.outcome AS feedback_outcome,
        f.recommended_at AS feedback_assigned,greatest(d.completed_at,history.last_activity) AS last_activity,
-       history.last_success+INTERVAL '24 hours' AS review_after
+       history.last_success+INTERVAL '24 hours' AS review_after,
+       f.pending AS feedback_pending
 FROM rounds d LEFT JOIN latest v ON v.issue_id=d.run_id
 LEFT JOIN feedback f ON f.owner=d.owner
 LEFT JOIN history ON history.owner=d.owner;

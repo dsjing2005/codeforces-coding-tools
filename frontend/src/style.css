@@ -146,6 +146,8 @@ input { padding: 9px 13px; min-width: 0; }
 .sync-list li div { display: flex; justify-content: space-between; align-items: center; gap: 8px; font-size: .9rem; }
 .sync-list small { display: block; margin-top: 5px; font-size: .8rem; overflow-wrap: anywhere; }
 .sync-status { font-size: .8rem; color: #58677d; }
+.sync-list .button { margin-top: 8px; }
+.sync-status.partial { color: #915700; }
 .sync-status.ready { color: var(--green); }
 .sync-status.running { color: #24549c; }
 .sync-status.failed { color: #9e321a; }
@@ -178,6 +180,11 @@ input { padding: 9px 13px; min-width: 0; }
 .problem-tags span { background: #f0f3f8; color: #4d607d; border-radius: 5px; padding: 3px 7px; font-size: .8rem; }
 .problem-tags .new-tag { background: var(--accent-bg); color: #943117; }
 .problem-tags .focus-tag { background: #e7edff; color: #244795; font-weight: 650; }
+.practice-origin, .variant-advice { display: grid; gap: 5px; font-size: .88rem; line-height: 1.65; overflow-wrap: anywhere; }
+.practice-origin, .review-content > .variant-advice {
+  background: #f4f7fd; padding: 10px 12px; border-left: 3px solid #92afe1; border-radius: 4px;
+}
+.practice-origin { margin: 10px 0; }
 .problem-controls { border-top: 1px solid #ecf0f5; padding-top: 12px; justify-content: space-between; }
 .problem-controls, .metrics-inline, .action-inline { display: flex; align-items: center; flex-wrap: wrap; gap: 9px; }
 .metrics-inline .muted { font-size: .83rem; }
@@ -201,9 +208,13 @@ input { padding: 9px 13px; min-width: 0; }
 .review summary, .assist summary, .review-materials summary { cursor: pointer; color: #314769; font-weight: 650; }
 .review-content, .review-form, .review-materials { margin-top: 10px; }
 .review-content { display: grid; gap: 10px; }
+.review-update { background: #edf7f5; color: #155f55; padding: 10px 12px; border-radius: 8px; font-size: .9rem; }
+.review-update p { margin: 4px 0 0; }
 .review-form { display: grid; gap: 8px; justify-items: start; }
 .review-form label { display: grid; width: 100%; gap: 5px; font-size: .89rem; }
 .review-form textarea, .review-form input { width: 100%; padding: 8px 10px; background: #fff; }
+.statement-status { display: grid; gap: 6px; color: #445672; font-size: .88rem; }
+.statement-ready { font-size: .86rem; color: var(--green); }
 .review-materials { font-size: .88rem; }
 .review-materials p, .review-materials details, .review-decision p, .assist-result p { margin: 8px 0; }
 .review-decision, .assist-result { background: #f4f7fd; border-radius: 8px; padding: 10px 12px; }
@@ -212,10 +223,12 @@ input { padding: 9px 13px; min-width: 0; }
 .review-focus { display: grid; gap: 10px; min-width: 0; padding: 12px; border: 1px solid #c8d7ef; border-radius: 8px; }
 .review-focus strong { color: var(--navy); font-size: .94rem; }
 .review-focus p, .focus-preview { margin: 0; font-size: .86rem; line-height: 1.6; }
-.focus-selectors { display: grid; gap: 10px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr)); }
-.focus-selectors label { display: grid; gap: 5px; min-width: 0; color: #425675; font-size: .85rem; }
-.focus-selectors select { min-width: 0; width: 100%; padding: 7px; background: white; }
 .review-materials pre { overflow: auto; background: #f4f7fd; border-radius: 6px; padding: 8px; margin: 6px 0; }
+.review-source { position: relative; max-height: 420px; tab-size: 4; line-height: 1.55; }
+.review-source code { display: block; width: max-content; min-width: 100%; }
+.review-source [data-line] { display: block; }
+.review-source [data-line]::before { content: attr(data-line); display: inline-block; min-width: 4ch; text-align: right; margin-right: 1em; color: #63738a; user-select: none; }
+.review-source .cited-line { background: #fff0bc; box-shadow: inset 3px 0 #bf840d; }
 .review-text { white-space: pre-wrap; overflow-wrap: anywhere; }
 .assist { min-width:0; overflow-wrap:anywhere; }
 .problem, .assist .review-materials { min-width:0; }

@@ -13,6 +13,7 @@ struct Tag {
     std::string_view name;
     std::string_view attributes;
     bool closing;
+    std::string_view rawText{};
 };
 
 std::optional<Tag> nextTag(std::string_view html, std::size_t from) {
@@ -37,32 +38,67 @@ std::optional<Tag> nextTag(std::string_view html, std::size_t from) {
         } else if (c == '\'' || c == '"') {
             quote = c;
         } else if (c == '>') {
-            return Tag{start, i + 1, html.substr(first, nameEnd - first),
+            const auto name = html.substr(first, nameEnd - first);
+            // HTML-like strings in JavaScript and CSS are not part of the document tree.
+            if (!closing && (name == "script" || name == "style")) {
+                const auto close = name == "script" ? "</script>" : "</style>";
+                const auto end = html.find(close, i + 1);
+                if (end == std::string_view::npos) return {};
+                return Tag{start, end + std::string_view(close).size(), name,
+                           html.substr(nameEnd, i - nameEnd), false, html.substr(i + 1, end - i - 1)};
+            }
+            return Tag{start, i + 1, name,
                        html.substr(nameEnd, i - nameEnd), closing};
         }
     }
     return {};
 }
 
+// Consume whole attribute values so strings such as data-note=' class="input"'
+// cannot masquerade as an attribute on the surrounding tag.
+std::string_view attribute(std::string_view attributes, std::string_view key) {
+    auto pos = attributes.find_first_not_of(whitespace);
+    while (pos != std::string_view::npos) {
+        const auto end = attributes.find_first_of("= \t\r\n\f", pos);
+        if (end == std::string_view::npos || end == pos) return {};
+        const auto name = attributes.substr(pos, end - pos);
+        pos = attributes.find_first_not_of(whitespace, end);
+        if (pos == std::string_view::npos || attributes[pos] != '=') continue;
+        pos = attributes.find_first_not_of(whitespace, pos + 1);
+        if (pos == std::string_view::npos) return {};
+        const auto quote = attributes[pos];
+        const bool quoted = quote == '"' || quote == '\'';
+        if (quoted) ++pos;
+        const auto stop = quoted ? attributes.find(quote, pos) : attributes.find_first_of(whitespace, pos);
+        if (quoted && stop == std::string_view::npos) return {};
+        if (name == key) return attributes.substr(pos, stop - pos);
+        if (stop == std::string_view::npos) return {};
+        pos = attributes.find_first_not_of(whitespace, stop + 1);
+    }
+    return {};
+}
+
 bool hasClass(std::string_view attributes, std::string_view name) {
-    for (auto pos = attributes.find("class"); pos != std::string_view::npos;
-         pos = attributes.find("class", pos + 5)) {
-        if (pos && whitespace.find(attributes[pos - 1]) == std::string_view::npos) continue;
-        const auto equal = attributes.find_first_not_of(whitespace, pos + 5);
-        if (equal == std::string_view::npos || attributes[equal] != '=') continue;
-        const auto start = attributes.find_first_not_of(whitespace, equal + 1);
-        if (start == std::string_view::npos || (attributes[start] != '"' && attributes[start] != '\'')) continue;
-        const auto end = attributes.find(attributes[start], start + 1);
-        if (end == std::string_view::npos) return false;
-        const auto classes = attributes.substr(start + 1, end - start - 1);
-        for (auto first = classes.find_first_not_of(whitespace); first != std::string_view::npos;) {
-            const auto last = classes.find_first_of(whitespace, first);
-            if (classes.substr(first, last - first) == name) return true;
-            if (last == std::string_view::npos) break;
-            first = classes.find_first_not_of(whitespace, last);
-        }
+    const auto classes = attribute(attributes, "class");
+    for (auto first = classes.find_first_not_of(whitespace); first != std::string_view::npos;) {
+        const auto last = classes.find_first_of(whitespace, first);
+        if (classes.substr(first, last - first) == name) return true;
+        if (last == std::string_view::npos) break;
+        first = classes.find_first_not_of(whitespace, last);
     }
     return false;
+}
+
+std::string_view luoguContext(std::string_view html) {
+    std::optional<std::string_view> data;
+    for (auto tag = nextTag(html, 0); tag; tag = nextTag(html, tag->end)) {
+        if (tag->name == "script" && !tag->closing &&
+            attribute(tag->attributes, "id") == "lentille-context") {
+            if (data || attribute(tag->attributes, "type") != "application/json") return {};
+            data = tag->rawText;
+        }
+    }
+    return data.value_or(std::string_view{});
 }
 
 struct Block {
@@ -153,8 +189,11 @@ std::string textContent(std::string_view html) {
             output += '<';
         } else if (tag->name == "sub" || tag->name == "sup") {
             output += tag->closing ? "}" : tag->name == "sub" ? "_{" : "^{";
-        } else if (tag->name == "br" || (tag->closing &&
-                   (tag->name == "p" || tag->name == "div" || tag->name == "li" || tag->name == "tr"))) {
+        } else if (tag->name == "br") {
+            // Consecutive breaks represent empty lines in preformatted samples.
+            output += '\n';
+        } else if (tag->closing &&
+                   (tag->name == "p" || tag->name == "div" || tag->name == "li" || tag->name == "tr")) {
             if (!output.empty() && output.back() != '\n') output += '\n';
         }
     }
@@ -192,26 +231,109 @@ JsonValue parseProblemStatement(std::string_view html) {
     sections["output"] = sectionText(output->contents);
     if (sections["description"].asString().empty() || sections["input"].asString().empty() ||
         sections["output"].asString().empty()) return {};
+    if (const auto note = findBlock(statement, "div", "note")) {
+        const auto text = sectionText(note->contents);
+        if (!text.empty()) sections["note"] = text;
+    }
 
     auto &examples = sections["examples"];
     examples = JsonValue(Json::arrayValue);
     const auto sampleTests = findBlock(statement, "div", "sample-tests");
     if (sampleTests) {
         const auto samples = sampleTests->contents;
-        for (auto in = findBlock(samples, "div", "input"); in; ) {
-            const auto out = findBlock(samples, "div", "output", in->end);
-            if (!out) { sections["incomplete"] = true; break; }
+        auto in = findBlock(samples, "div", "input");
+        auto out = findBlock(samples, "div", "output");
+        while (in && out) {
+            // An orphaned input must never be paired with the next example's output.
+            if (out->start < in->end) {
+                sections["incomplete"] = true;
+                out = findBlock(samples, "div", "output", out->end);
+                continue;
+            }
+            auto next = findBlock(samples, "div", "input", in->end);
+            if (next && next->start < out->end) {
+                sections["incomplete"] = true;
+                in = next;
+                continue;
+            }
             const auto inputPre = findBlock(in->contents, "pre");
             const auto outputPre = findBlock(out->contents, "pre");
             if (inputPre && outputPre) {
                 JsonValue sample(Json::objectValue);
                 sample["input"] = textContent(inputPre->contents);
                 sample["output"] = textContent(outputPre->contents);
-                examples.append(std::move(sample));
+                if (sample["output"].asString().empty()) sections["incomplete"] = true;
+                else examples.append(std::move(sample));
             } else sections["incomplete"] = true;
-            in = findBlock(samples, "div", "input", out->end);
+            in = next;
+            out = findBlock(samples, "div", "output", out->end);
         }
-        if (examples.empty()) sections["incomplete"] = true;
+        if (in || out || examples.empty()) sections["incomplete"] = true;
     }
     return sections;
+}
+
+JsonValue parseLuoguStatement(std::string_view html, std::int64_t contest,
+                              const std::string &index, const std::string &title) {
+    // Only read the embedded JSON. Never execute scripts or forward page metadata.
+    if (html.size() > 2 * 1024 * 1024) return {};
+    const auto json = luoguContext(html);
+    if (json.empty()) return {};
+    JsonValue context;
+    Json::CharReaderBuilder options;
+    options["stackLimit"] = 64;
+    options["rejectDupKeys"] = true;
+    options["failIfExtra"] = true;
+    const std::unique_ptr<Json::CharReader> reader(options.newCharReader());
+    try {
+        if (!reader->parse(json.data(), json.data() + json.size(), &context, nullptr)) return {};
+    } catch (const Json::Exception &) { return {}; }
+    if (!context.isObject() || !context["data"].isObject()) return {};
+    const auto &p = context["data"]["problem"];
+    const auto key = std::to_string(contest) + index;
+    const auto url = "https://codeforces.com/problemset/problem/" + std::to_string(contest) + "/" + index;
+    if (!p.isObject() || p["type"] != "CF" || p["pid"] != "CF" + key || p["name"] != title ||
+        !p["vjudge"].isObject() || p["vjudge"]["id"] != key || p["vjudge"]["link"] != url ||
+        !p["content"].isObject() || !p["samples"].isArray() || p["samples"].empty()) return {};
+    const auto &content = p["content"];
+    if (content["locale"] != "en" || content["name"] != title) return {};
+    const auto valid = [](const JsonValue &v, bool allowEmpty = false) {
+        if (!v.isString()) return false;
+        const auto text = v.asString();
+        return text.size() <= 48000 && text.find('\0') == std::string::npos &&
+            (allowEmpty || text.find_first_not_of(whitespace) != std::string::npos);
+    };
+    const auto read = [&](const char *field) {
+        std::string text;
+        if (valid(content[field])) appendText(text, content[field].asString());
+        return text;
+    };
+    JsonValue result(Json::objectValue);
+    result["source"] = "luogu";
+    result["url"] = url;
+    result["description"] = read("description");
+    result["input"] = read("formatI");
+    result["output"] = read("formatO");
+    for (const auto *field : {"description", "input", "output"})
+        if (!valid(result[field])) return {};
+    for (const auto *field : {"background", "hint"})
+        if (!content[field].isNull() && !valid(content[field], true)) return {};
+    if (const auto background = read("background"); !background.empty())
+        result["description"] = background + "\n\n" + result["description"].asString();
+    if (const auto note = read("hint"); !note.empty()) result["note"] = note;
+    for (const auto *field : {"description", "input", "output", "note"}) {
+        if (!result.isMember(field)) continue;
+        const auto text = result[field].asString();
+        if (text.find("![") != std::string::npos || text.find("<img") != std::string::npos ||
+            text.find("<svg") != std::string::npos || text.find("\\includegraphics") != std::string::npos)
+            return {};
+    }
+    for (const auto &sample : p["samples"]) {
+        if (!sample.isArray() || sample.size() != 2 || !valid(sample[0], true) || !valid(sample[1])) return {};
+        JsonValue example;
+        example["input"] = sample[0];
+        example["output"] = sample[1];
+        result["examples"].append(std::move(example));
+    }
+    return result;
 }
