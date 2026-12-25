@@ -244,6 +244,9 @@ void SyncRunner::run(const std::string &requested, bool full) {
                 ON CONFLICT (profile_id,contest_id) DO UPDATE SET contest_name=excluded.contest_name,
                     rank=excluded.rank,old_rating=excluded.old_rating,new_rating=excluded.new_rating,
                     updated_at=excluded.updated_at
+                WHERE (rating_changes.contest_name,rating_changes.rank,rating_changes.old_rating,
+                       rating_changes.new_rating,rating_changes.updated_at) IS DISTINCT FROM
+                      (excluded.contest_name,excluded.rank,excluded.old_rating,excluded.new_rating,excluded.updated_at)
             )", encodeJson(history));
         });
     }
@@ -256,18 +259,8 @@ void SyncRunner::run(const std::string &requested, bool full) {
             const auto catalog = client_.problems();
             transact(db_, [&](Database &tx) {
                 lockPracticeProfile(tx);
-                tx.execSqlSync("UPDATE problems SET in_catalog=false WHERE in_catalog");
-                const auto imported = tx.execSqlSync(R"(
-                    INSERT INTO problems(contest_id,problem_index,title,rating,tags,in_catalog)
-                    SELECT DISTINCT ON (x."contestId",x.index) x."contestId",x.index,x.name,x.rating,
-                           ARRAY(SELECT DISTINCT unnest(x.tags)),true
-                    FROM jsonb_to_recordset($1::jsonb) AS x("contestId" bigint,index text,name text,
-                                                          rating integer,tags text[])
-                    WHERE x."contestId">0 AND x.index ~ '^[A-Za-z0-9]+$'
-                    ON CONFLICT (contest_id,problem_index) DO UPDATE
-                    SET title=excluded.title,rating=excluded.rating,tags=excluded.tags,in_catalog=true
-                )", encodeJson(catalog));
-                if (imported.affectedRows() == 0)
+                const auto imported = tx.execSqlSync("SELECT sync_problem_catalog($1::jsonb)", encodeJson(catalog));
+                if (imported[0][0].as<int>() == 0)
                     throw std::runtime_error("Codeforces 未返回有效题目，已保留原题库");
                 tx.execSqlSync(R"(
                     UPDATE submissions x SET problem_id=p.id FROM problems p

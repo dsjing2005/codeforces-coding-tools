@@ -9,11 +9,45 @@ const { evidenceChanges, ReviewEvidence, ReviewSupplement } = await load("/src/R
 const { draftValues } = await load("/src/useReviewDraft.ts");
 const { reviewQueueChanged, nextReviewTime } = await load("/src/reviewState.ts");
 const { writeReviewOnce } = await load("/src/useReview.ts");
+const { call } = await load("/src/api.ts");
+const { dashboardRevisions } = await load("/src/useDashboard.ts");
+
+test("review updates invalidate the review and training views independently of timer ticks", () => {
+  const data = {today:"2026-12-24",sync:{},reviewRevision:"9007199254740992",session:{id:"1",items:[{position:1}]}};
+  const before = dashboardRevisions(data);
+  const after = dashboardRevisions({...data,reviewRevision:"9007199254740993"});
+  assert.equal(after.revision,before.revision);
+  assert.equal(after.practiceRevision,before.practiceRevision);
+  assert.notEqual(after.reviewRevision,before.reviewRevision);
+  data.session.items[0].elapsed = 300;
+  assert.deepEqual(dashboardRevisions(data),before);
+  data.session.items[0].skipped = true;
+  assert.notEqual(dashboardRevisions(data).practiceRevision,before.practiceRevision);
+  assert.notEqual(dashboardRevisions(data).reviewRevision,before.reviewRevision);
+});
+
+test("review acknowledgement timeout only triggers a status read and does not replay a paid job", async t => {
+  const requests = [];
+  const queued = {state:"running",attempt:"4",history:[]};
+  t.mock.method(globalThis,"fetch",async (url,options) => {
+    requests.push([url,options.method ?? "GET"]);
+    assert.ok(options.signal instanceof AbortSignal);
+    if (options.method === "POST") throw new DOMException("timeout","TimeoutError");
+    return Response.json(queued);
+  });
+  const location = {id:"17",position:2};
+  const result = await writeReviewOnce(() => call("/api/review",{...location,action:"analyze"}),location);
+  assert.deepEqual(requests,[["/api/review","POST"],["/api/review?id=17&position=2","GET"]]);
+  assert.deepEqual(result.state,queued);
+  assert.match(result.error,/任务确认超时/);
+  assert.equal(result.saved,false);
+});
 
 test("an unrelated spacing deadline refreshes a ready preview without a sibling panel", () => {
   const review = {history: [{schedule: "ready", preview: {next: true}}], queueReviewAfter: 120};
   assert.equal(nextReviewTime(review), 120);
   assert.equal(nextReviewTime({...review, history: [{schedule: "spacing", reviewAfter: 95}]}), 95);
+  assert.equal(nextReviewTime({...review, queueRefreshAt: 80}), 80);
   assert.equal(nextReviewTime({...review, queueReviewAfter: null}), Infinity);
 });
 
@@ -169,6 +203,32 @@ test("previous materials retain their model, statement origin, and answers", () 
   assert.match(html, /哪一步？/);
   assert.match(html, /l &lt; r/);
   assert.doesNotMatch(html, /官方题面缓存/);
+});
+
+test("incomplete historical timelines preserve notes without inventing a first submission", () => {
+  const later = {id:"2",verdict:"OK",hasSource:true,time:12345};
+  for (const timeline of [null,{},[null,later],[later],[later,later]]) {
+    const perception = {truth:{submissions:{timeline,total:2}},userReport:{reflection:"原始笔记"}};
+    assert.deepEqual(evidenceChanges({perception,currentSubmissions:[later]}),[]);
+    const html = render(Materials,{id:"7",position:1,perception});
+    assert.match(html,/历史提交时间线不完整.*原始笔记/s);
+    assert.doesNotMatch(html,/首交通过版本|首次提交 #|undefined|NaN/);
+  }
+});
+
+test("review timeline identifies the exact assignment window, including both boundary seconds", () => {
+  const timeline = [100,101,200,201].map(time=>({id:String(time),time,verdict:"WRONG_ANSWER",hasSource:false}));
+  const perception = {
+    truth:{tags:[],submissions:{total:4,withSource:0,timeline,adjacentDiffs:[]}},
+    userReport:{reflection:"",knownStatement:""},missing:[],
+  };
+  const assignment = {topic:"math",source:"automatic",rating:1200,outcome:"attempted",attempts:2};
+  const show = times => render(Materials,{id:"1",position:1,
+    perception:{...perception,practiceContext:{assignment:{...assignment,...times}}}});
+  assert.doesNotMatch(show({}),/布置前|本次补练|后续练习/);
+  assert.match(show({assignedAt:100,reassignedAt:200}),
+    /#100[^<]*布置前.*#101[^<]*本次补练.*#200[^<]*本次补练.*#201[^<]*后续练习/s);
+  assert.match(show({assignedAt:100}),/#201[^<]*本次补练/);
 });
 
 test("review excerpts identify omitted pairs and preserve the sample number", () => {

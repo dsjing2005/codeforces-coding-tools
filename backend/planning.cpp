@@ -33,15 +33,15 @@ practice::PracticePlan practicePlan(Database &db, const std::string &period) {
         WITH unresolved AS (
             -- Do not let a later AC look like a first-try solve, or a pending
             -- verdict dilute the sample. Post-AC submissions cannot change it.
-            SELECT DISTINCT x.problem_id FROM submissions x
+            SELECT DISTINCT x.problem_id FROM resolved_submissions x
             WHERE x.profile_id=1 AND (x.verdict IS NULL OR x.verdict='TESTING')
               AND NOT EXISTS (
-                  SELECT 1 FROM submissions a WHERE a.profile_id=x.profile_id
+                  SELECT 1 FROM resolved_submissions a WHERE a.profile_id=x.profile_id
                     AND a.problem_id=x.problem_id AND a.verdict='OK'
                     AND (a.submitted_at,a.cf_submission_id)<(x.submitted_at,x.cf_submission_id)
               )
         ), events AS (
-            SELECT problem_id,submitted_at AS activity,verdict FROM submissions
+            SELECT problem_id,submitted_at AS activity,verdict FROM resolved_submissions
             WHERE profile_id=1 AND verdict NOT IN ('TESTING','SKIPPED')
             UNION ALL
             SELECT i.problem_id,i.skipped_at,NULL FROM practice_items i
@@ -61,7 +61,7 @@ practice::PracticePlan practicePlan(Database &db, const std::string &period) {
             SELECT r.id,r.activity,coalesce(k.topic,practice_primary_topic(p.tags,m.topics)) AS topic,
                    coalesce(k.skill_key,'') AS skill,
                    CASE WHEN r.accepted AND (
-                       SELECT x.verdict FROM submissions x
+                       SELECT x.verdict FROM resolved_submissions x
                        WHERE x.profile_id=1 AND x.problem_id=r.id AND x.verdict NOT IN ('TESTING','SKIPPED')
                        ORDER BY x.submitted_at,x.cf_submission_id LIMIT 1
                    )='OK' THEN 'easy'
@@ -161,7 +161,7 @@ Schedule scheduledQueue(Database &db) {
                l.focus_diagnosis_run_id IS NULL AND l.ended_at IS NOT NULL AND l.outcome IN ('blocked','skipped')
                  AND NOT coalesce((s.recommendation->'feedback'->>'retry')::boolean,false)
                  AND NOT EXISTS (
-                    SELECT 1 FROM submissions x JOIN problems solved ON solved.id=x.problem_id
+                    SELECT 1 FROM resolved_submissions x JOIN problems solved ON solved.id=x.problem_id
                     JOIN problem_skills mark USING (contest_id,problem_index)
                     WHERE x.profile_id=l.profile_id AND mark.skill_key=l.focus_skill
                       AND x.verdict='OK' AND x.submitted_at>=l.recommended_at

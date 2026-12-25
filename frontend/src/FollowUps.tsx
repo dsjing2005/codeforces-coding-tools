@@ -1,27 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 import { problemUrl } from "./api";
-import { topicLabels } from "./topics";
+import { focusLabel, type ReviewLocation } from "./diagnosis";
+import { filters, states, followUpPage, reassignmentNote, type FollowUp, type FollowUpLocation, type FollowUpNavigation } from "./followUpData";
 
-const states = {
-  assigned: "暂无有效提交", attempted: "已尝试", blocked: "多次未通过",
-  skipped: "已跳过", accepted: "组内通过", late: "结束后通过", judging: "等待判题",
-};
-const filters = { all: "全部", pending: "待完成", accepted: states.accepted, late: states.late };
-const pageSize = 5;
-type Target = { id: string; position: number };
-export type FollowUp = Target & {
-  contest: number; index: string; title: string; difficulty: number;
-  topic: string | null; skill: string | null; reinforcement: boolean; retry: boolean;
-  attempts: number; pending?: number; day: string; solvedDay: string | null;
-  state: keyof typeof states; origin: Target | null;
-};
-export type FollowUpLocation = { filter: keyof typeof filters; page: number };
-export type FollowUpNavigation = {
-  restore: FollowUpLocation | null;
-  onOpenFollowUp: (id: string, position: number, location: FollowUpLocation) => void;
-};
-
-export function FollowUps({ items, restore, onOpenFollowUp }: FollowUpNavigation & { items: FollowUp[] }) {
+export function FollowUps({ items, restore, onOpenFollowUp, onOpenTraining }: FollowUpNavigation & { items: FollowUp[] }) {
   const panel = useRef<HTMLElement>(null);
   const [location, setLocation] = useState<FollowUpLocation>(restore ?? { filter: "all", page: 1 });
   useEffect(() => {
@@ -30,15 +12,8 @@ export function FollowUps({ items, restore, onOpenFollowUp }: FollowUpNavigation
     panel.current?.scrollIntoView({ block: "start" });
   }, [restore]);
 
-  const groups = {
-    all: items, pending: items.filter(item => !item.solvedDay),
-    accepted: items.filter(item => item.state === "accepted"), late: items.filter(item => item.state === "late"),
-  };
-  const { filter } = location;
-  const filtered = groups[filter];
-  const pages = Math.max(1, Math.ceil(filtered.length / pageSize));
-  const page = Math.min(location.page, pages);
-  const open = ({ id, position }: Target) => onOpenFollowUp(id, position, { filter, page });
+  const { groups, filter, page, pages, rows } = followUpPage(items, location);
+  const open = ({ id, position }: ReviewLocation) => onOpenFollowUp(id, position, { filter, page });
   return <section className="panel follow-ups" aria-label="补练追踪" tabIndex={-1} ref={panel}>
     <div className="section-heading">
       <h2>补练追踪</h2>
@@ -49,16 +24,18 @@ export function FollowUps({ items, restore, onOpenFollowUp }: FollowUpNavigation
           </button>)}
       </div>
     </div>
-    <small>近 90 天按北京时间统计，同题只看最近一次布置。有效提交计至首次 AC，结束后通过不改变组内成绩。</small>
-    {filtered.length ? <ul>{filtered.slice((page - 1) * pageSize, page * pageSize).map(item => {
-      const { origin, topic } = item;
-      const focus = item.skill ?? (topic && (topicLabels[topic] ?? topic));
+    <small>近 90 天按北京时间统计，同题只看最近一次补练。有效提交计至首次 AC 或下次布置，结束后通过不改变组内成绩。</small>
+    {filter === "judging" && <small>已通过的题也可能有更早的提交待判。判定更新后才能确认是否一次通过。</small>}
+    {rows.length ? <ul>{rows.map(item => {
+      const { origin, topic, run } = item;
+      const focus = focusLabel(topic, item.skill);
       return <li key={item.id + "/" + item.position}>
         <div className="follow-up-problem">
           <a href={problemUrl(item.contest, item.index)} target="_blank" rel="noreferrer">
             <strong>{item.contest}{item.index}</strong> {item.title}
           </a>
           <small>{item.day} 布置 · {item.difficulty} · {item.retry ? "换题巩固" : item.reinforcement ? "近期巩固" : "复盘补练"}{focus && " · " + focus}</small>
+          {item.reassignedDay && <small>{reassignmentNote(item.reassignedDay)}</small>}
         </div>
         <div className="follow-up-result">
           <span className={"pill " + (item.solvedDay ? "ac" : item.state === "blocked" ? "needs-work" : "")}>
@@ -68,6 +45,7 @@ export function FollowUps({ items, restore, onOpenFollowUp }: FollowUpNavigation
             {item.solvedDay && " · " + item.solvedDay + " 通过"}</small>
         </div>
         <div className="action-inline">
+          {run && <button className="button small" onClick={() => onOpenTraining(run, { filter, page })}>训练成效</button>}
           {origin && <button className="button small" onClick={() => open(origin)}>{item.retry ? "上次补练" : "原题复盘"}</button>}
           <button className="button small" onClick={() => open(item)}>本题复盘</button>
         </div>

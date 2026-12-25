@@ -3,7 +3,9 @@ import { createRoot } from "react-dom/client";
 import { useSnapshot } from "./api";
 import { Contests } from "./Contests";
 import { Analytics } from "./Analytics";
-import type { FollowUpLocation } from "./FollowUps";
+import { Training } from "./training/Training";
+import type { FollowUpLocation } from "./followUpData";
+import { practicePage, trainingPage, trainingReview, reviewBackLabel, type Page } from "./navigation";
 import { Records, initialFilter } from "./Records";
 import { Coverage, PracticeList } from "./Practice";
 import { SyncPanel } from "./SyncPanel";
@@ -14,13 +16,14 @@ import type { Session } from "./practiceSession";
 import "./style.css";
 
 function App() {
-  const { data, revision, takenAt, busy, action, error, clearError } = useDashboard();
+  const { data, revision, practiceRevision, reviewRevision, takenAt, busy, action, error, clearError } = useDashboard();
   const [handle, setHandle] = useState("");
-  const [section, setSection] = useState<"practice" | "records" | "contests" | "analytics">("practice");
+  const [page, setPage] = useState<Page>(() => practicePage(null));
+  const { section } = page;
   const [recordFilter, setRecordFilter] = useState(initialFilter);
-  const [selected, setSelected] = useState<string | null>(null);
-  const [reviewPosition, setReviewPosition] = useState<number | null>(null);
-  const [followUpReturn, setFollowUpReturn] = useState<FollowUpLocation | null>(null);
+  const selected = section === "practice" ? page.selected : null;
+  const reviewPosition = section === "practice" ? page.position : null;
+  const trainingOrigin = section === "training" ? page.from : undefined;
   const { notificationPermission, enableNotification } = useNotifications();
   const archiveId = selected && selected !== data?.session?.id ? selected : null;
   const archive = useSnapshot<Session>(section === "practice" && archiveId
@@ -28,21 +31,21 @@ function App() {
   const session = archiveId ? archive.data : data?.session;
   const activeSession = data?.session?.end === null ? data.session : null;
 
-  const showSession = useCallback((id: string | null, position?: number, from?: FollowUpLocation) => {
-    setSelected(id === activeSession?.id && !position ? null : id);
-    setReviewPosition(position ?? null);
-    setFollowUpReturn(from ?? null);
-    setSection("practice");
-    clearError();
-    window.scrollTo(0, 0);
-  }, [activeSession?.id, clearError]);
-
-  const showRecords = useCallback((filter: typeof initialFilter) => {
-    setRecordFilter(filter);
-    setSection("records");
+  const navigate = useCallback((next: Page) => {
+    setPage(next);
     clearError();
     window.scrollTo(0, 0);
   }, [clearError]);
+
+  const showSession = useCallback((id: string | null, position?: number, from?: FollowUpLocation) =>
+    navigate(practicePage(id, activeSession?.id, position, from)), [activeSession?.id, navigate]);
+  const showTraining = useCallback((run: string, from: FollowUpLocation) =>
+    navigate(trainingPage(run, from)), [navigate]);
+
+  const showRecords = useCallback((filter: typeof initialFilter) => {
+    setRecordFilter(filter);
+    navigate({ section: "records" });
+  }, [navigate]);
 
   const showSubmissions = useCallback((day: string) =>
     showRecords({ ...initialFilter, type: "submissions", day }), [showRecords]);
@@ -59,11 +62,9 @@ function App() {
   const active = Boolean(activeSession);
   const notice = error || data?.job.error || (data?.ready && data.sync.submissions?.status === "failed"
     ? "最近一次提交同步失败，推荐和统计可能缺少最新记录。请重试同步。" : "");
-  const practiceRevision = [revision, data?.session?.id, data?.session?.end,
-    data?.session?.items.filter(item => item.skipped).map(item => item.position).join(",")].join("/");
-  const reviewBack = followUpReturn
-    ? { label: "返回补练追踪", action: () => { setSection("analytics"); clearError(); } }
-    : { label: reviewPosition ? "返回复盘列表" : "返回记录", action: returnToRecords };
+  const reviewBack = section === "practice"
+    ? { label: reviewBackLabel(page), action: () => navigate(page.from) }
+    : { label: "返回记录", action: returnToRecords };
   return <div className="app-shell">
     <aside className="sidebar">
       <div className="brand"><span className="brand-mark" aria-hidden="true">&lt;/&gt;</span>
@@ -73,11 +74,11 @@ function App() {
           <span className="nav-icon" aria-hidden="true">▤</span>练习工作台</button>
         <button aria-current={section === "records" ? "page" : undefined} onClick={returnToRecords}>
           <span className="nav-icon" aria-hidden="true">◷</span>历史记录</button>
-        <button aria-current={section === "analytics" ? "page" : undefined} onClick={() => {
-          setFollowUpReturn(null); setSection("analytics"); clearError();
-        }}>
+        <button aria-current={section === "analytics" ? "page" : undefined} onClick={() => navigate({ section: "analytics" })}>
           <span className="nav-icon" aria-hidden="true">◈</span>学习分析</button>
-        <button aria-current={section === "contests" ? "page" : undefined} onClick={() => { setSection("contests"); clearError(); }}>
+        <button aria-current={section === "training" ? "page" : undefined} onClick={() => navigate(trainingPage())}>
+          <span className="nav-icon" aria-hidden="true">◎</span>训练成效</button>
+        <button aria-current={section === "contests" ? "page" : undefined} onClick={() => navigate({ section: "contests" })}>
           <span className="nav-icon" aria-hidden="true">⚑</span>比赛列表</button>
       </nav>
       <div className="sidebar-footer"><span>本地工作区</span><span className="local-marker" aria-hidden="true" /></div>
@@ -86,25 +87,35 @@ function App() {
     <main className="workspace">
       <PracticeClock takenAt={takenAt} running={!!activeSession?.items.some(item => item.running)}>
         <header className="page-header">
-          <div><h1>{{practice: "练习工作台", records: "历史记录", analytics: "学习分析", contests: "比赛列表"}[section]}</h1>
+          <div><h1>{{practice: "练习工作台", records: "历史记录", analytics: "学习分析", training: "训练成效", contests: "比赛列表"}[section]}</h1>
             {section !== "contests" && data?.profile && <p className="profile"><strong>@{data.profile.handle}</strong><span>{data.profile.rating ?? "未定级"} rating</span>
               {data.profile.maxRating !== null && <span>峰值 {data.profile.maxRating}</span>}</p>}</div>
-          {section !== "contests" && data?.profile && <button className="button" disabled={busy || data.job.running} onClick={() => void action("/api/sync", {})}>
-            {data.job.running ? "同步中…" : "同步 Codeforces"}</button>}
+          {section !== "contests" && data?.profile && <div className="action-inline">
+            {data.pendingReviews > 0 && <button className="button small subtle"
+              onClick={() => showRecords({ ...initialFilter, type: "reviews", status: "pending" })}>
+              复盘处理中 · {data.pendingReviews}</button>}
+            <button className="button" disabled={busy || data.job.running} onClick={() => void action("/api/sync", {})}>
+              {data.job.running ? "同步中…" : "同步 Codeforces"}</button>
+          </div>}
         </header>
 
         {notice && <p className="notice" role="alert">{notice}</p>}
         <TimerReminders session={activeSession} busy={busy} permission={notificationPermission}
           acknowledge={(id, position) => void action("/api/practice/action", { id, position, action: "acknowledgeReminder" })}/>
         {section === "contests" ? <Contests /> : !data ? <p className="muted" role="status">正在连接本地服务…</p> :
+          section === "training" ? <Training run={page.run} select={run => setPage({ ...page, run })} revision={reviewRevision}
+            pendingReviews={data.pendingReviews}
+            ready={!!data.profile && data.ready && !data.job.running} practice={() => showSession(null)}
+            back={trainingOrigin && (() => navigate(trainingOrigin))}
+            open={(item,run) => navigate(trainingReview(page,item,run))}/> :
           section === "analytics" ? (data.profile
             ? <Analytics syncing={data.job.running} ready={data.ready}
                 revision={practiceRevision} onViewDay={showSubmissions} onViewBacklog={showBacklog}
-                restore={followUpReturn} onOpenFollowUp={showSession} />
+                restore={page.restore ?? null} onOpenFollowUp={showSession} onOpenTraining={showTraining} />
             : <p className="notice">请先前往练习工作台绑定 Codeforces 账号并同步记录。</p>) :
           section === "records" && data.profile ?
             <Records filter={recordFilter} onFilter={setRecordFilter} onChoose={showSession}
-              revision={practiceRevision} /> :
+              revision={recordFilter.type === "reviews" ? reviewRevision : practiceRevision} /> :
           <div className="dashboard">
             <div className="main-column">
               {!data.profile ? <section className="panel welcome">
@@ -136,7 +147,7 @@ function App() {
                   </section>
                   {archive.error && <p className="notice" role="alert">{archive.error} <button className="button small" onClick={archive.retry}>重试</button></p>}
                   {archiveId && !session && !archive.error && <p role="status">正在读取历史练习…</p>}
-                  {session && <PracticeList key={session.id} session={session} revision={practiceRevision} busy={busy}
+                  {session && <PracticeList key={session.id} session={session} revision={reviewRevision} busy={busy}
                     reviewModel={{ source: data.reviewModel, name: data.reviewModelName }} reviewPosition={reviewPosition}
                     reviewBack={reviewBack}
                     notificationPermission={notificationPermission} enableNotification={() => void enableNotification()}

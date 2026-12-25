@@ -101,6 +101,7 @@ export function Contests() {
         setSchedule(result);
         setError("");
       }
+      return result.refreshing ? 3000 : 15000;
     } catch {
       if (request === revision.current) setError("无法读取比赛列表，请重试。");
     } finally {
@@ -108,7 +109,7 @@ export function Contests() {
     }
   }, []);
 
-  usePolling(read, 3000, !requesting);
+  usePolling(read, 15000, !requesting);
   useEffect(() => () => { ++revision.current; }, []);
 
   const now = Math.floor(Date.now() / 1000);

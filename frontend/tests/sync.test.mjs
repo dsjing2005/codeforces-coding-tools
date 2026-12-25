@@ -4,6 +4,7 @@ import { load, render } from "./render.mjs";
 
 const { SyncPanel } = await load("/src/SyncPanel.tsx");
 const { Records, initialFilter } = await load("/src/Records.tsx");
+const { useDashboard } = await load("/src/useDashboard.ts");
 const panel = (sources, submissions) => render(SyncPanel, {
   sync: { sources, submissions }, sourceConfigured: true,
 });
@@ -48,4 +49,32 @@ test("missing sources can be filtered independently of verdict", () => {
   });
   assert.match(html, /value="ac" selected=""/);
   assert.match(html, /value="missing" selected=""/);
+});
+
+test("rapid timer switches stay ordered and a missing response only triggers a read", async t => {
+  let action;
+  render(function Dashboard() {
+    action = useDashboard().action;
+    return null;
+  }, {});
+  const pending = Promise.withResolvers();
+  const requests = [];
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    assert.ok(options.signal instanceof AbortSignal);
+    if (!options.body) {
+      requests.push(url);
+      return Response.json({ session: { id: "17", items: [] } });
+    }
+    const { position } = JSON.parse(options.body);
+    requests.push(position);
+    if (position === 1) await pending.promise;
+    if (position === 2) throw new DOMException("timeout", "TimeoutError");
+    return Response.json({ id: "17", items: [{ position, running: true }] });
+  });
+  const start = position => action("/api/practice/action", { id: "17", action: "start", position });
+  const switches = [start(1), start(2), start(3)];
+  assert.deepEqual(requests, [1]);
+  pending.resolve();
+  assert.deepEqual(await Promise.all(switches), [true, false, true]);
+  assert.deepEqual(requests, [1, 2, "/api/dashboard?history=0&coverage=0", 3]);
 });

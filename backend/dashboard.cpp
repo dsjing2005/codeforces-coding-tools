@@ -108,7 +108,7 @@ JsonValue records(Database &db, const std::string &type, int limit, int offset =
         FROM (
             SELECT x.*,p.title,s.cf_submission_id IS NOT NULL AS has_source,coalesce(p.contest_id,x.cf_contest_id) AS contest,
                    coalesce(p.problem_index,x.cf_problem_index) AS idx
-            FROM submissions x LEFT JOIN problems p ON p.id=x.problem_id
+            FROM resolved_submissions x LEFT JOIN problems p ON p.id=x.problem_id
             LEFT JOIN submission_sources s ON s.cf_submission_id=x.cf_submission_id
             WHERE x.profile_id=1
               AND ($6::text='' OR (s.cf_submission_id IS NOT NULL)=($6='cached'))
@@ -126,8 +126,9 @@ JsonValue records(Database &db, const std::string &type, int limit, int offset =
     )", limit, offset, query, day, status, filters.source);
 }
 
-JsonValue backlogPage(Database &db, int limit, int offset, const std::string &query,
-                      const std::string &topic, const std::string &sort) {
+JsonValue backlogPage(Database &db, int limit, int offset, const RecordFilters &filter) {
+    const auto &topic = filter.topic;
+    const auto &sort = filter.sort;
     if (topic.size() > 100 || topic.find('\0') != std::string::npos ||
         (!sort.empty() && sort != "recent" && sort != "attempts" && sort != "difficulty")) {
         throw ApiError(400, "无效的待补题筛选条件");
@@ -135,24 +136,27 @@ JsonValue backlogPage(Database &db, int limit, int offset, const std::string &qu
     // Check for an AC across the entire history before filtering by catalog metadata.
     auto result = queryJson(db, R"(
         WITH matched AS (
-            SELECT u.contest,u.idx,u.attempts,u.last_attempt,u.verdict,p.title,p.rating,p.tags
+            SELECT u.contest,u.idx,u.attempts,u.pending,u.last_attempt,u.verdict,p.title,p.rating,p.tags
             FROM learning_outcomes u LEFT JOIN problems p ON p.id=u.pid
             WHERE u.solved IS NULL
               AND ($3::text='' OR strpos(lower(concat(contest,idx,' ',p.title)),lower($3))>0)
               AND ($4::text='' OR $4=ANY(p.tags))
+              AND ($6::text='' OR (u.pending>0)=($6='pending'))
         )
         SELECT jsonb_build_object('type','backlog','total',count(*),'entries',ARRAY(
             SELECT jsonb_build_object('contest',contest,'index',idx,'title',title,'difficulty',rating,
                    'tags',coalesce(tags,'{}'),'attempts',attempts,'at',extract(epoch FROM last_attempt),
-                   'verdict',verdict)
+                   'verdict',verdict,'pending',pending)
             FROM matched
             ORDER BY CASE WHEN $5::text='attempts' THEN attempts END DESC,
                      CASE WHEN $5='difficulty' THEN rating END ASC NULLS LAST,
                      last_attempt DESC,contest,idx
             LIMIT $1::int OFFSET $2::int
         )) FROM matched
-    )", limit, offset, query, topic, sort);
-    result["more"] = result["total"].asInt64() > offset + limit;
+    )", limit, offset, filter.query, topic, sort, filter.status);
+    const auto total = result["total"].asInt64();
+    result["more"] = total > offset + limit;
+    result["lastPage"] = total ? (total-1)/limit+1 : Json::Int64{1};
     return result;
 }
 
@@ -161,7 +165,8 @@ JsonValue backlogPage(Database &db, int limit, int offset, const std::string &qu
 JsonValue recordPage(Database &db, const std::string &type, int page, const RecordFilters &filter) {
     static const std::set<std::string> reviewFilters = {"notes","diagnosis","question","followup","pending","unfinished"};
     static const std::set<std::string> submissionFilters = {"ac","failed","pending","skipped"};
-    const auto &filters = type == "reviews" ? reviewFilters : submissionFilters;
+    static const std::set<std::string> backlogFilters = {"pending","settled"};
+    const auto &filters = type == "reviews" ? reviewFilters : type == "backlog" ? backlogFilters : submissionFilters;
     if (filter.query.size() > 400 || filter.query.find('\0') != std::string::npos ||
         (!filter.day.empty() && !validDay(filter.day)) ||
         (!filter.source.empty() && (type != "submissions" || (filter.source != "cached" && filter.source != "missing"))) ||
@@ -169,7 +174,7 @@ JsonValue recordPage(Database &db, const std::string &type, int page, const Reco
         throw ApiError(400, "无效的筛选条件");
     }
     constexpr int pageSize = 20;
-    if (type == "backlog") return backlogPage(db, pageSize, (page - 1) * pageSize, filter.query, filter.topic, filter.sort);
+    if (type == "backlog") return backlogPage(db, pageSize, (page - 1) * pageSize, filter);
     auto entries = records(db, type, pageSize + 1, (page - 1) * pageSize, filter);
     JsonValue result;
     result["type"] = type;
@@ -184,6 +189,8 @@ JsonValue dashboard(Database &db, bool includeHistory, bool includeCoverage) {
         SELECT jsonb_build_object(
             'today', (statement_timestamp() AT TIME ZONE 'Asia/Shanghai')::date,
             'sourceConfigured', EXISTS (SELECT 1 FROM source_authorizations WHERE profile_id=1),
+            'reviewRevision', (SELECT revision::text FROM review_activity WHERE id=1),
+            'pendingReviews', (SELECT count(*) FROM practice_reviews WHERE state IN ('queued','running')),
             'reviewModel', CASE WHEN EXISTS (SELECT 1 FROM deepseek_authorization WHERE id=1)
                                THEN 'deepseek' ELSE 'local' END,
             'sessionId', coalesce(

@@ -15,6 +15,38 @@ BEGIN
     END IF;
 END $$;
 
+-- Raw problem keys, duplicate tags, cohort boundaries and pending first verdicts.
+-- All rows are rolled back before the regular review fixtures.
+INSERT INTO problems(contest_id,problem_index,title,rating,tags)
+SELECT 99998, i::text, 'Profile sample', 1200, ARRAY['geometry','geometry']
+FROM generate_series(1,9) i;
+INSERT INTO submissions(cf_submission_id,profile_id,cf_contest_id,cf_problem_index,
+                        submitted_at,programming_language,verdict)
+SELECT 8100+seq,1,99998,idx::text,
+       (((now() AT TIME ZONE 'Asia/Shanghai')::date-age)::timestamp AT TIME ZONE 'Asia/Shanghai'),'C++',verdict
+FROM (VALUES (1,1,0,'TESTING'),(2,1,0,'OK'),(3,2,29,'WRONG_ANSWER'),(4,2,1,'OK'),
+             (5,3,30,'OK'),(6,4,59,'WRONG_ANSWER'),(7,5,60,'OK'),(8,6,89,'OK'),
+             (9,7,90,'OK'),(10,8,179,'OK'),(11,9,180,'OK'),(12,1,1,'SKIPPED')) v(seq,idx,age,verdict);
+DO $$
+DECLARE skill jsonb;
+BEGIN
+    SELECT s INTO STRICT skill FROM learning_analytics,
+        jsonb_array_elements(report->'skills') s WHERE s->>'tag'='geometry';
+    IF NOT (skill @> '{"total":9,"solved":8,"first":6,"firstKnown":8,"afterRetry":1,
+        "windows":{"recent30":{"total":2,"first":0,"firstKnown":1,"solved":2,"afterRetry":1},
+                   "prior30":{"total":2,"first":1,"solved":1},
+                   "recent90":{"total":6,"first":3,"solved":5},
+                   "prior90":{"total":2,"first":2}}}') THEN
+        RAISE EXCEPTION 'Incorrect skill history %',skill;
+    END IF;
+    UPDATE submissions SET verdict='WRONG_ANSWER' WHERE cf_submission_id=8101;
+    SELECT s INTO STRICT skill FROM learning_analytics,
+        jsonb_array_elements(report->'skills') s WHERE s->>'tag'='geometry';
+    IF NOT (skill @> '{"windows":{"recent30":{"firstKnown":2,"afterRetry":2,"first":0}}}') THEN
+        RAISE EXCEPTION 'Delayed first verdict lost %',skill;
+    END IF;
+END $$;
+
 INSERT INTO problems(contest_id,problem_index,title,rating,tags)
 SELECT 99999, i::text, 'Pool eligibility', 1200, ARRAY['math'] FROM generate_series(1,6) i;
 INSERT INTO submissions(cf_submission_id,profile_id,problem_id,submitted_at,programming_language,verdict)
@@ -27,6 +59,13 @@ BEGIN
         FROM practice_pool(1,current_date,ARRAY['math'],1100,1300)
         WHERE contest_id=99999) IS DISTINCT FROM ARRAY['4/false','5/true','6/false'] THEN
         RAISE EXCEPTION 'Incorrect eligibility or attempt classification in practice_pool';
+    END IF;
+    UPDATE submissions x SET problem_id=NULL,cf_contest_id=p.contest_id,cf_problem_index=p.problem_index
+    FROM problems p WHERE p.id=x.problem_id AND p.contest_id=99999;
+    IF (SELECT array_agg(problem_index || '/' || tried::text ORDER BY problem_index)
+        FROM practice_pool(1,current_date,ARRAY['math'],1100,1300)
+        WHERE contest_id=99999) IS DISTINCT FROM ARRAY['4/false','5/true','6/false'] THEN
+        RAISE EXCEPTION 'Raw Codeforces keys changed pool eligibility';
     END IF;
 END $$;
 ROLLBACK;
@@ -66,6 +105,8 @@ SELECT x.sid,1,i.problem_id,now()-interval '45 minutes','GNU C++17',x.verdict
 FROM (VALUES (4999,1,'SKIPPED'),(5001,1,'WRONG_ANSWER'),(5002,1,'OK'),(5003,1,'OK'),(5004,2,'OK'),
              (5005,3,'OK'),(5006,4,'WRONG_ANSWER')) x(sid,pos,verdict)
 JOIN practice_items i ON i.position=x.pos;
+-- Force review citations, source access and the timeline to span both key formats.
+UPDATE submissions SET problem_id=NULL,cf_contest_id=474,cf_problem_index='B' WHERE cf_submission_id=5001;
 INSERT INTO submission_sources(cf_submission_id,source_bytes) VALUES
     (5001,convert_to('if (ok) r = mid - 1;', 'UTF8')),
     (5002,convert_to(E'if (ok) r = mid;\nelse l = mid + 1;', 'UTF8')),

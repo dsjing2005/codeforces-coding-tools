@@ -221,6 +221,8 @@ ReviewPrompt makePrompt(const Material &material) {
         rules += "\npracticeContext 仅是背景，assignment 是本题布置时的目标及截至本次复盘的结果，"
             "previousChoice 是这份想法上次的补练方向，automatic 表示先前的模型诊断。"
             "attempts 仅计有效判定，pending 是待判次数。有待判时不能认定一次通过或将待判算作失败。"
+            "timeline 是全题历史。本次补练只统计 time 大于 assignedAt 且不超过 reassignedAt（若有）的提交，"
+            "均为 Unix 秒。不能把其他练习组的 AC 或失败归到本次补练。"
             "originPractice 是原题练习建议，task 是本题检查任务。结合本次独立证据说明原卡点是否再次出现、"
             "是否有新的困难。若已经解决且没有新卡点，无需重复安排。用户最新纠正优先。"
             "选题目标、历史选择、通过或受阻都不能单独作为诊断证据。若自述含糊，追问原目标的哪一步仍有困难或是否卡在别处。";

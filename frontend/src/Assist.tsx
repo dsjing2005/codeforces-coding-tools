@@ -1,7 +1,8 @@
 import { useState } from "react";
 import { nextHint, pending, useAssist, type Run } from "./useAssist";
 import { modelLabel, type ModelSelection } from "./model";
-import { ManualStatement, type ManualSections, statementOrigin as origin } from "./Statement";
+import { ManualStatement, type ManualSections } from "./Statement";
+import { statementOrigin as origin } from "./statementInfo";
 
 function Solution({ result }: {result: Record<string,string>}) {
   const [notice, setNotice] = useState("");

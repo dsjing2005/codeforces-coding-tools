@@ -7,6 +7,8 @@ export function syncFixture() {
   let mode = "idle";
   const pages = [];
   const handle = "local_test";
+  const catalogEntry = { contestId: 93001, index: "A", name: "Catalog sample", rating: 1200, tags: ["math","dp","dp"] };
+  const ratings = [];
   const dashboard = "dashboard?history=0&coverage=0";
 
   function respond(req, res) {
@@ -14,7 +16,12 @@ export function syncFixture() {
     res.setHeader("content-type", "application/json");
     const ok = result => res.end(JSON.stringify({ status: "OK", result }));
     if (pathname === "/api/user.info") return ok([{ handle, rating: 1200 }]);
-    if (pathname === "/api/user.rating") return ok([]);
+    if (pathname === "/api/user.rating") return ok(ratings);
+    if (pathname === "/api/problemset.problems") {
+      if (mode === "invalidCatalog") return ok({ problems: [{ ...catalogEntry, index: "!" }] });
+      return ok({ problems: [catalogEntry, { ...catalogEntry, contestId: 1001, rating: null },
+        { ...catalogEntry, contestId: 1002, tags: ["dp"] }] });
+    }
     if (pathname !== "/api/user.status" || mode === "idle") return res.writeHead(404).end();
     const signed = searchParams.has("apiSig");
     pages.push({ signed, from: searchParams.get("from"), count: searchParams.get("count"),
@@ -175,6 +182,52 @@ export function syncFixture() {
     assert.deepEqual(pages.map(p => p.from), ["1","91"]);
     assert.equal(calls.length, beforeRepair);
     console.log("Signed and public pagination gap protection and retry checks passed.");
+
+    const refreshCatalog = async () => {
+      fixtureSql("UPDATE sync_states SET last_success_at=now()-interval '2 days' WHERE scope='catalog'");
+      await api("sync", {});
+      return (await settled()).sync.catalog;
+    };
+    ratings.push({ contestId: 93001, contestName: "Sync sample", rank: 75,
+      oldRating: 1150, newRating: 1200, ratingUpdateTimeSeconds: 1700000000 });
+    fixtureSql(`UPDATE problems SET in_catalog=false WHERE contest_id=1002;
+      CREATE TABLE test_catalog_ids AS SELECT contest_id,id FROM problems WHERE contest_id IN (1001,1002,1003)`);
+    assert.equal((await refreshCatalog()).status, "ready");
+    fixtureSql(`DO $$ BEGIN
+      IF (SELECT count(*) FROM problems WHERE in_catalog)<>3 OR
+         (SELECT count(*) FROM test_catalog_ids JOIN problems USING(contest_id,id))<>3 OR
+         NOT EXISTS (SELECT 1 FROM problems WHERE contest_id=1001 AND in_catalog AND rating IS NULL
+                     AND title='Catalog sample' AND tags=ARRAY['dp','math']) OR
+         NOT EXISTS (SELECT 1 FROM problems WHERE contest_id=1002 AND in_catalog) OR
+         NOT EXISTS (SELECT 1 FROM problems WHERE contest_id=1003 AND NOT in_catalog) OR
+         NOT EXISTS (SELECT 1 FROM submissions s JOIN problems p ON p.id=s.problem_id
+                     WHERE s.cf_submission_id=93001 AND p.contest_id=93001) THEN
+        RAISE EXCEPTION 'Catalog update lost IDs, tags, availability or submission links';
+      END IF;
+    END $$;
+    CREATE TABLE test_catalog_versions AS SELECT id,xmin::text AS version FROM problems;
+    CREATE TABLE test_rating_versions AS SELECT contest_id,xmin::text AS version FROM rating_changes`);
+    catalogEntry.tags = ["dp","math"];
+    assert.equal((await refreshCatalog()).status, "ready");
+    fixtureSql(`DO $$ BEGIN
+      IF NOT EXISTS (SELECT 1 FROM test_rating_versions v JOIN rating_changes r USING(contest_id)
+                     WHERE r.contest_id=93001 AND r.rank=75 AND v.version=r.xmin::text) THEN
+        RAISE EXCEPTION 'Identical rating history was lost or rewritten';
+      END IF;
+    END $$`);
+    ratings[0].rank = 72;
+    mode = "invalidCatalog";
+    assert.equal((await refreshCatalog()).status, "failed");
+    fixtureSql(`DO $$ BEGIN
+      IF NOT EXISTS (SELECT 1 FROM rating_changes WHERE contest_id=93001 AND rank=72) THEN
+        RAISE EXCEPTION 'Changed contest rank was not imported';
+      END IF;
+      IF EXISTS (SELECT 1 FROM test_catalog_versions v FULL JOIN problems p USING(id)
+                 WHERE v.version IS DISTINCT FROM p.xmin::text) THEN
+        RAISE EXCEPTION 'Identical or invalid catalog rewrote existing rows';
+      END IF;
+    END $$`);
+    console.log("Catalog changes, stable IDs, unchanged rows and invalid imports passed.");
   }
   return { respond, verify };
 }

@@ -235,6 +235,17 @@ try {
   assert.equal(coverage.topics.find(t => t.name === "binary search").distance, 0);
   await api("review-model", { action: "bind", key: "local-test-only" });
   const check = position => api("statement", { id: "1", position });
+  const training = run => api("training?run=" + run);
+  const activity = async () => {
+    const {reviewRevision,pendingReviews} = await api("dashboard?history=0&coverage=0");
+    assert.match(reviewRevision,/^\d+$/);
+    return {revision:BigInt(reviewRevision),pending:pendingReviews};
+  };
+  const initialActivity = await activity();
+  assert.equal(initialActivity.pending,0);
+  assert.deepEqual(await activity(),initialActivity);
+  assert.deepEqual(await api("training"), {cases:[], detail:null, refreshAt:null});
+  await api("training?run=invalid", undefined, 400);
   await api("statement", { id: "1", position: 2, url: "https://invalid.example" }, 400);
   assert.equal((await check(1)).state, "cached");
   assert.equal((await api("review?id=1&position=2")).statementInfo.state, "unchecked");
@@ -476,6 +487,16 @@ try {
   assert.equal(first.result.practice, decision.practice);
   assert.equal(first.result.evidence.find(e => e.ref === "AC1").submissionId, "5002");
   assert.equal(first.focus.source, "automatic");
+  const baseline = await training(first.focus.run);
+  assert.equal(baseline.detail.run, first.focus.run);
+  assert.equal(baseline.detail.timelineComplete, true);
+  assert.equal(baseline.detail.attempts, 2);
+  assert.equal(baseline.detail.accepted, true);
+  assert.equal(baseline.detail.summary, decision.summary);
+  assert.equal(baseline.detail.exercises.length, 0);
+  assert.ok(baseline.detail.evidence.some(e => e.ref === "AC1" && e.submissionId === "5002"));
+  assert.ok(baseline.detail.evidence.some(e => e.source === "reflection" && e.text === input.userReport.reflection));
+  assert.doesNotMatch(JSON.stringify(baseline), /if \(ok\)|END OF STATEMENT|source_bytes|private metadata/);
   assert.equal(first.focus.options, undefined);
   assert.equal(first.history[0].preview.contest, 706);
   assert.equal(first.history[0].preview.commonMistake, "fixture-706");
@@ -491,6 +512,9 @@ try {
     alternateVariant: variant, ignoredField: "must be discarded",
   });
   assert.equal(stale.result.ignoredField, undefined);
+  const obsolete = await training(first.focus.run);
+  assert.equal(obsolete.detail, null);
+  assert.ok(obsolete.cases.some(c => c.run === stale.focus.run));
   assert.equal(stale.history[0].preview.contest, 1742);
   simulateAC(6001, "SELECT id FROM problems WHERE contest_id=1742 AND problem_index='E'");
   const refreshed = (await api("review?id=1&position=1")).history[0].preview;
@@ -525,6 +549,9 @@ try {
       if (current.state === "running") break;
     }
     assert.equal(current.state, "running");
+    const runningActivity = await activity();
+    assert.equal(runningActivity.pending,1);
+    assert.ok(runningActivity.revision > initialActivity.revision);
     assert.equal(current.history[0].schedule, "reviewing");
     assert.equal(current.history[0].preview, undefined);
     const waiting = await api("practice", {});
@@ -536,6 +563,7 @@ try {
     holdReply = undefined;
   }
   const restored = await retry;
+  assert.equal((await activity()).pending,0);
   assert.equal(restored.focus.run, ranked.focus.run);
   assert.equal(restored.previousDiagnosis.summary, decision.summary);
   assert.deepEqual(restored.perceptionModel, ranked.model);
@@ -547,6 +575,35 @@ try {
   assert.equal(group.items[0].contest, 600);
   assert.equal(group.items[0].focusSkill, decision.skillKey);
   assert.deepEqual(group.recommendation.origin, { contest: 474, index: "B", practice: decision.practice, variant: detail });
+  const assigned = (await training(ranked.focus.run)).detail.exercises;
+  assert.equal(assigned.length, 1);
+  assert.equal(assigned[0].task, detail.task);
+  assert.equal(assigned[0].matched, true);
+  assert.equal(assigned[0].contest, 600);
+  assert.equal(assigned[0].prior, false);
+  // Check legacy data without changing the scenario for the recommendation tests.
+  fixtureSql(`BEGIN;
+    INSERT INTO submissions(cf_submission_id,profile_id,cf_contest_id,cf_problem_index,submitted_at,programming_language,verdict)
+    VALUES (5998,1,600,'B',now()-interval '1 day','C++','WRONG_ANSWER');
+    UPDATE practice_review_runs SET decision=jsonb_set(decision,'{evidence}','null'),
+        perception=jsonb_set(perception,'{truth,submissions,timeline}','{}') WHERE id=${ranked.focus.run};
+    DO $$ DECLARE detail jsonb;
+    BEGIN
+      detail := training_progress(${ranked.focus.run})->'detail';
+      IF (detail @> '{"evidence":[],"timelineComplete":false,"attempts":0,"accepted":false,"exercises":[{"prior":true}]}') IS NOT TRUE THEN
+        RAISE EXCEPTION 'Invalid snapshot or prior attempt detection';
+      END IF;
+      FOR detail IN SELECT value FROM jsonb_array_elements(
+        '[[{"id":"5002","verdict":"OK"}],[{"id":"5002","verdict":"WRONG_ANSWER"},{"id":"5002","verdict":"OK"}]]'
+      ) LOOP
+        UPDATE practice_review_runs SET perception=jsonb_set(perception,'{truth,submissions,timeline}',detail)
+          WHERE id=${ranked.focus.run};
+        IF (training_progress(${ranked.focus.run})->'detail' @>
+            '{"timelineComplete":false,"attempts":0,"accepted":false}') IS NOT TRUE THEN
+          RAISE EXCEPTION 'Partial or duplicate timeline was counted as a baseline';
+        END IF;
+      END LOOP;
+    END $$; ROLLBACK;`);
   assert.ok(group.items.slice(1).every(item => item.contest === 90002));
   assert.equal(calls.length, beforeGroup);
   const step = (action, position, expected) => api("practice/action", { id: group.id, action, position }, expected);
@@ -566,7 +623,9 @@ try {
   assert.equal(afterSkip.preview.contest, 706);
   assert.equal(afterSkip.preview.variant, undefined);
   assert.equal(afterSkip.preview.feedback.aim, 1200);
+  const beforeDismiss = await activity();
   const stopped = await api("review/focus", { ...focus, dismiss: true });
+  assert.ok((await activity()).revision > beforeDismiss.revision);
   assert.equal(stopped.focus.state, "dismissed");
   assert.equal(stopped.focus.assigned, true);
   await api("review", { id:"1", position:1, action:"analyze", reflection:stopped.reflection, text:stopped.statement,
@@ -592,6 +651,9 @@ try {
   assert.equal(assignment.originPractice, decision.practice);
   assert.equal(assignment.task, detail.task);
   assert.equal(assignment.outcome, "skipped");
+  assert.equal(assignment.assignedAt, Math.floor(group.start));
+  assert.equal(assignment.reassignedAt, undefined);
+  assert.match(calls.at(-1).system, /assignedAt.*reassignedAt/);
   assert.ok(rechecked.every(v => !v.requirement?.includes("空前缀")));
   const next = followup.history.find(h => String(h.runId) === followup.focus.run).preview;
   assert.equal(next.contest, 706);
@@ -618,14 +680,26 @@ try {
   assert.ok(sibling.history.some(entry => entry.schedule === "ready"));
   assert.ok(!sibling.history.some(entry => entry.schedule === "spacing"));
   assert.equal(sibling.queueReviewAfter, waitingRound.reviewAfter);
+  assert.equal(sibling.queueRefreshAt, waitingRound.reviewAfter);
+  assert.equal((await training(followup.focus.run)).refreshAt, waitingRound.reviewAfter);
+  fixtureSql(`BEGIN;
+    -- A ready diagnosis should expire even without a write to the review queue.
+    UPDATE practice_review_runs SET completed_at=CURRENT_TIMESTAMP-INTERVAL '14 days',focus_updated_at=NULL
+      WHERE id=${unrelated.focus.run};
+    DO $$ BEGIN
+      IF NOT EXISTS (SELECT 1 FROM diagnostic_follow_ups WHERE run_id=${unrelated.focus.run}
+                     AND schedule='expired' AND next_schedule_change IS NULL) THEN
+        RAISE EXCEPTION 'Diagnosis still active at the expiration boundary';
+      END IF;
+    END $$; ROLLBACK;`);
   await api("review/focus", { id:"1",position:4,run:unrelated.focus.run,
     revision:unrelated.focus.revision,dismiss:true });
   const gap = await api("practice", {});
   assert.ok(gap.items.every(item => item.contest !== 1878 && item.contest !== 1850));
   acceptFirst(6003);
   await finish(gap.id);
-  fixtureSql(`INSERT INTO submissions(cf_submission_id,profile_id,problem_id,submitted_at,programming_language,verdict)
-    SELECT 5999,1,problem_id,submitted_at,'C++','TESTING' FROM submissions WHERE cf_submission_id=6002`);
+  fixtureSql(`INSERT INTO submissions(cf_submission_id,profile_id,cf_contest_id,cf_problem_index,submitted_at,programming_language,verdict)
+    SELECT 5999,1,706,'B',submitted_at,'C++','TESTING' FROM submissions WHERE cf_submission_id=6002`);
   const provisional = await activeRound();
   assert.equal(provisional.roundAccepted, 1);
   assert.equal(provisional.preview.feedback.pending, 1);
@@ -633,7 +707,9 @@ try {
   assert.equal(provisional.preview.feedback.aim, 1200);
   const pendingFeedback = (await api("analytics")).followUps.find(f => f.id === second.id && f.position === 1);
   assert.equal(pendingFeedback.pending, 1);
+  assert.equal(pendingFeedback.run, followup.focus.run);
   assert.equal(pendingFeedback.state, "accepted");
+  assert.equal((await training(followup.focus.run)).detail.exercises.find(e => e.id === second.id).pending, 1);
   fixtureSql("UPDATE submissions SET verdict='SKIPPED' WHERE cf_submission_id=5999");
   const spaced = await activeRound();
   assert.equal(spaced.schedule, "ready");
@@ -646,6 +722,62 @@ try {
   const complete = await activeRound();
   assert.equal(complete.roundAccepted, 2);
   assert.equal(complete.schedule, "complete");
+  const finishedTraining = await training(followup.focus.run);
+  assert.equal(finishedTraining.cases.find(c => c.run === followup.focus.run).schedule, "complete");
+  assert.equal(finishedTraining.detail.exercises.filter(e => e.matched && e.outcome === "accepted").length, 2);
+  assert.ok(finishedTraining.detail.exercises.every(e => e.id !== group.id && e.pending === 0));
+  assert.equal((await training(ranked.focus.run)).detail.exercises[0].outcome, "skipped");
+  // Review a particular earlier exercise, not the newest one for its diagnosis.
+  const originOfSecond = (await api("review?id=" + second.id + "&position=1")).history.find(h => h.origin);
+  assert.equal(String(originOfSecond.runId), followup.focus.run);
+  assert.equal(originOfSecond.variantContest, 706);
+  assert.equal(originOfSecond.variantStatus, "accepted");
+  fixtureSql(`BEGIN;
+    UPDATE practice_sessions SET recommended_at=now()-interval '10 minutes', ended_at=now()-interval '5 minutes'
+      WHERE id=${second.id};
+    INSERT INTO practice_sessions(id,profile_id,period_start,target_rating,recommended_at,ended_at)
+      OVERRIDING SYSTEM VALUE VALUES(990001,1,current_date,1200,now()-interval '2 seconds',now());
+    INSERT INTO practice_items(session_id,position,problem_id,recommended_rating,recommended_tags)
+      SELECT 990001,3,problem_id,recommended_rating,recommended_tags FROM practice_items
+      WHERE session_id=${second.id} AND position=1;
+    UPDATE submissions SET submitted_at=date_trunc('second',now())-interval '2 seconds', verdict='TESTING'
+      WHERE cf_submission_id=6002;
+    INSERT INTO submissions(cf_submission_id,profile_id,problem_id,submitted_at,programming_language,verdict)
+      SELECT 6199,1,problem_id,now()-interval '1 second','C++','OK' FROM submissions WHERE cf_submission_id=6002;
+    DO $$ DECLARE report_data jsonb;
+    BEGIN
+      IF NOT EXISTS (SELECT 1 FROM practice_follow_ups WHERE session_id=${second.id} AND position=1
+                     AND outcome='judging' AND pending=1 AND attempts=0 AND next_assignment IS NOT NULL)
+         OR NOT EXISTS (SELECT 1 FROM practice_progress WHERE session_id=990001 AND position=3
+                        AND settled=1 AND pending=0 AND accepted_at IS NOT NULL) THEN
+        RAISE EXCEPTION 'Same-second boundary or ordinary reassignment incorrectly attributed';
+      END IF;
+      UPDATE submissions SET verdict='WRONG_ANSWER' WHERE cf_submission_id=6002;
+      SELECT report INTO report_data FROM learning_analytics;
+      IF NOT EXISTS (SELECT 1 FROM jsonb_array_elements(report_data->'followUps') e
+                     WHERE e->>'id'='${second.id}' AND e->>'state'='attempted' AND e->>'reassignedDay' IS NOT NULL)
+         OR NOT EXISTS (SELECT 1 FROM diagnostic_follow_ups WHERE run_id=${followup.focus.run}
+                        AND round_accepted=1 AND schedule<>'pending')
+         OR NOT EXISTS (SELECT 1 FROM jsonb_array_elements(training_progress(${followup.focus.run})#>'{detail,exercises}') e
+                        WHERE e->>'id'='${second.id}' AND e->>'outcome'='attempted' AND e->>'reassignedDay' IS NOT NULL) THEN
+        RAISE EXCEPTION 'Ordinary AC was attributed to an older follow-up or blocked the queue';
+      END IF;
+      UPDATE submissions SET verdict='OK' WHERE cf_submission_id=6002;
+      IF NOT EXISTS (SELECT 1 FROM practice_follow_ups WHERE session_id=${second.id} AND position=1
+                     AND outcome='accepted' AND attempts=1 AND pending=0 AND late) THEN
+        RAISE EXCEPTION 'Delayed verdict from the original window was lost';
+      END IF;
+      INSERT INTO practice_review_runs(id,session_id,position,reflection,perception,decision,focus_state)
+        OVERRIDING SYSTEM VALUE SELECT 990002,session_id,position,reflection,perception,decision,'confirmed'
+        FROM practice_review_runs WHERE id=${followup.focus.run};
+      INSERT INTO diagnostic_memory(run_id,profile_id,problem_id,topic,issue_key,skill_key)
+        SELECT 990002,profile_id,problem_id,topic,issue_key,skill_key FROM diagnostic_memory
+        WHERE run_id=${followup.focus.run};
+      IF (review_issue_history(${second.id},1)#>'{history,0}') @>
+          '{"origin":true,"runId":${followup.focus.run},"variantContest":706,"schedule":"inactive"}' IS NOT TRUE THEN
+        RAISE EXCEPTION 'Reanalysis displaced the original exercise in review history';
+      END IF;
+    END $$; ROLLBACK;`);
   // The older exercise was solved after the newer one was skipped.
   fixtureSql(`UPDATE submissions SET verdict='WRONG_ANSWER' WHERE cf_submission_id=6004;
     UPDATE practice_items SET skipped_at=clock_timestamp() WHERE session_id=${finalGroup.id} AND position=1;
@@ -653,9 +785,15 @@ try {
   const late = await activeRound();
   assert.equal(late.roundAccepted, 1);
   assert.equal(late.schedule, "spacing");
+  const revisedTraining = (await training(followup.focus.run)).detail.exercises;
+  assert.equal(revisedTraining.find(e => e.id === second.id).late, true);
+  assert.equal(revisedTraining.find(e => e.id === finalGroup.id).outcome, "skipped");
   assert.equal(late.preview, undefined);
-  fixtureSql(`UPDATE submissions SET verdict='OK' WHERE cf_submission_id=6004;
-    UPDATE practice_items SET skipped_at=NULL WHERE session_id=${finalGroup.id} AND position=1`);
+  fixtureSql("UPDATE submissions SET verdict='OK' WHERE cf_submission_id=6004");
+  const skippedAC = (await training(followup.focus.run)).detail.exercises.find(e => e.id === finalGroup.id);
+  assert.equal(skippedAC.skipped, true);
+  assert.equal(skippedAC.outcome, "accepted");
+  fixtureSql(`UPDATE practice_items SET skipped_at=NULL WHERE session_id=${finalGroup.id} AND position=1`);
   assert.equal((await activeRound()).schedule, "complete");
   assert.equal(calls.length, beforeSpacing);
   console.log("Stale candidate, spacing, difficulty progression and completion checks passed.");
@@ -712,7 +850,14 @@ try {
     .entries.find(e => e.id === "1" && e.position === 4);
   const changeNote = async text => api("review", {id:"1", position:4, action:"save", text});
   assert.ok(await entryFor("diagnosis"));
+  const beforeNote = await activity();
   assert.equal((await changeNote("需要复查状态转移")).stale, true);
+  const savedNote = await activity();
+  assert.ok(savedNote.revision > beforeNote.revision);
+  await changeNote("需要复查状态转移");
+  assert.deepEqual(await activity(),savedNote);
+  fixtureSql("BEGIN; UPDATE practice_items SET reflection='' WHERE session_id=1 AND position=4; ROLLBACK");
+  assert.deepEqual(await activity(),savedNote);
   assert.equal(await entryFor("diagnosis"), undefined);
   assert.equal((await entryFor("notes")).summary, null);
   await review(4, {status:"question",question:"怎么初始化？"}, "question");

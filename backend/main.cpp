@@ -162,6 +162,11 @@ int main(int argc, char **argv) {
         route("/api/analytics", drogon::Get, work, port, [&](const Request &) {
             return queryJson(*database, "SELECT report FROM learning_analytics");
         });
+        route("/api/training", drogon::Get, work, port, [&](const Request &request) {
+            const auto run = request->getParameter("run");
+            return queryJson(*database, "SELECT training_progress($1::bigint)",
+                             run.empty() ? std::int64_t{0} : parseId(run, "无效的诊断编号"));
+        });
         route("/api/records", drogon::Get, work, port, [&](const Request &request) {
             const auto page = request->getParameter("page");
             if (page.empty() || page.size() > 7 || page.find_first_not_of("0123456789") != std::string::npos ||
@@ -171,7 +176,7 @@ int main(int argc, char **argv) {
             const auto type = request->getParameter("type");
             return recordPage(*database, type, std::stoi(page), {
                 request->getParameter("q"), request->getParameter("day"),
-                request->getParameter(type == "reviews" ? "status" : "verdict"),
+                request->getParameter(type == "reviews" || type == "backlog" ? "status" : "verdict"),
                 request->getParameter("topic"), request->getParameter("sort"), request->getParameter("source")
             });
         });

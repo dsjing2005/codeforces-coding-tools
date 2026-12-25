@@ -7,7 +7,7 @@ CREATE OR REPLACE FUNCTION practice_attempt_summary(
 LANGUAGE sql STABLE AS $$
     WITH accepted AS (
         SELECT x.submitted_at, x.cf_submission_id
-        FROM submissions x
+        FROM resolved_submissions x
         WHERE x.profile_id=who AND x.problem_id=problem AND x.verdict='OK'
           AND x.submitted_at>date_trunc('second',assigned_at) AND x.submitted_at<=through_at
         ORDER BY x.submitted_at,x.cf_submission_id LIMIT 1
@@ -17,7 +17,7 @@ LANGUAGE sql STABLE AS $$
            count(*) FILTER (WHERE x.verdict IS NULL OR x.verdict='TESTING'),
            max(x.submitted_at) FILTER (WHERE x.verdict NOT IN ('TESTING','SKIPPED')),
            max(x.submitted_at) FILTER (WHERE x.verdict IS DISTINCT FROM 'SKIPPED')
-    FROM submissions x LEFT JOIN accepted a ON true
+    FROM resolved_submissions x LEFT JOIN accepted a ON true
     WHERE x.profile_id=who AND x.problem_id=problem
       AND x.submitted_at>date_trunc('second',assigned_at) AND x.submitted_at<=through_at
       AND (a.cf_submission_id IS NULL OR

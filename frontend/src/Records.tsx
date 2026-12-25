@@ -1,5 +1,5 @@
-import { memo, useEffect, useState } from "react";
-import { call, problemUrl } from "./api";
+import { memo, useEffect } from "react";
+import { problemUrl, useSnapshot } from "./api";
 import { reviewStates } from "./reviewState";
 import { topicLabels } from "./topics";
 
@@ -16,10 +16,10 @@ type Submission = {
 };
 type Unsolved = {
   contest: number; index: string; title: string | null; difficulty: number | null;
-  tags: string[]; attempts: number; at: number; verdict: string;
+  tags: string[]; attempts: number; pending: number; at: number; verdict: string;
 };
 type Page = { more: boolean } & (
-  { type: "backlog"; entries: Unsolved[]; total: number } |
+  { type: "backlog"; entries: Unsolved[]; total: number; lastPage: number } |
   { type: "sessions"; entries: Practice[] } |
   { type: "reviews"; entries: ReviewEntry[] } |
   { type: "ratings"; entries: Rating[] } |
@@ -50,7 +50,7 @@ const placeholders = {
 
 function RecordList({ page, onChoose }: { page: Page; onChoose: ChooseRecord }) {
   if (page.type === "backlog") return <div className="table-scroll"><table className="submission-records">
-    <thead><tr><th>待补题目</th><th>有效提交</th><th>最近尝试（北京时间）</th></tr></thead>
+    <thead><tr><th>待补题目</th><th>提交情况</th><th>最近有效尝试（北京时间）</th></tr></thead>
     <tbody>{page.entries.map(entry => <tr key={entry.contest + "/" + entry.index}>
       <td>
         <a href={problemUrl(entry.contest, entry.index)} target="_blank" rel="noreferrer">
@@ -60,7 +60,9 @@ function RecordList({ page, onChoose }: { page: Page; onChoose: ChooseRecord }) 
           " · " + entry.tags.map(tag => topicLabels[tag] ?? tag).join("、")}</small>
         <small className="mobile-time">{time.format(entry.at * 1000)} 北京时间</small>
       </td>
-      <td>{entry.attempts} 次<small>最近一次 · {verdictLabels[entry.verdict] ?? entry.verdict}</small></td>
+      <td>{entry.attempts} 次有效提交
+        {entry.pending > 0 && <small>另有 {entry.pending} 次判定中</small>}
+        <small>最近判定 · {verdictLabels[entry.verdict] ?? entry.verdict}</small></td>
       <td>{time.format(entry.at * 1000)}</td>
     </tr>)}</tbody>
   </table></div>;
@@ -119,41 +121,20 @@ export const Records = memo(function Records({ filter, onFilter, onChoose, revis
   filter: RecordFilter; onFilter: (next: RecordFilter) => void; onChoose: ChooseRecord;
   revision: string;
 }) {
-  const [result, setResult] = useState<{ url: string; page: Page } | null>(null);
-  const [error, setError] = useState("");
-  const [retry, setRetry] = useState(0);
   const { type, page, q, day, status, topic, sort, source } = filter;
+  const query = q.trim();
   const url = "/api/records?" + new URLSearchParams({
-    type, page: String(page), q: q.trim(),
+    type, page: String(page), q: query,
     ...(type === "submissions" && source ? { source } : {}),
-    ...(type === "backlog" ? { topic, sort } : { day, [type === "reviews" ? "status" : "verdict"]: status }),
+    ...(type === "backlog" ? { topic, sort, status } : { day, [type === "reviews" ? "status" : "verdict"]: status }),
   });
-  const current = result?.url === url ? result.page : null;
+  const { data: current, error, retry } = useSnapshot<Page>(url, revision, query ? 250 : 0);
   useEffect(() => {
-    const controller = new AbortController();
-    const { signal } = controller;
-    setError("");
-    async function read() {
-      try {
-        const response = await call<Page>(url, undefined, signal);
-        if (signal.aborted) return;
-        if (!response.entries.length && filter.page > 1) {
-          // A sync can remove the last matching row on a filtered page.
-          onFilter({ ...filter, page: 1 });
-          return;
-        }
-        setResult({ url, page: response });
-        if (response.type === "reviews" && response.entries.some(entry =>
-          entry.state === "queued" || entry.state === "running")) {
-          timer = window.setTimeout(read, 3000);
-        }
-      } catch (failure) {
-        if (!signal.aborted) setError((failure as Error).message);
-      }
+    if (current && !current.entries.length && filter.page > 1) {
+      // A sync can remove the last matching row on a filtered page.
+      onFilter({ ...filter, page: current.type === "backlog" ? current.lastPage ?? 1 : 1 });
     }
-    let timer = window.setTimeout(read, q.trim() ? 250 : 0);
-    return () => { controller.abort(); window.clearTimeout(timer); };
-  }, [url, revision, retry, filter, onFilter]);
+  }, [current, filter, onFilter]);
 
   function update(values: Partial<RecordFilter>) {
     onFilter({ ...filter, page: 1, ...values });
@@ -162,7 +143,7 @@ export const Records = memo(function Records({ filter, onFilter, onChoose, revis
     update({ page: next });
     window.scrollTo(0, 0);
   }
-  const filtered = Boolean(q || day || status || topic || source);
+  const filtered = Boolean(query || day || status || topic || source);
   return <section className="panel records" aria-label="历史记录">
     <div className="tabs" role="group" aria-label="记录类型">
       {([["sessions", "练习"], ["reviews", "复盘"], ["ratings", "比赛"], ["submissions", "提交"], ["backlog", "待补"]] as const).map(([key, label]) =>
@@ -177,6 +158,11 @@ export const Records = memo(function Records({ filter, onFilter, onChoose, revis
         <select aria-label="待补题目方向" value={topic} onChange={event => update({ topic: event.target.value })}>
           <option value="">全部方向</option>
           {Object.entries(topicLabels).map(([tag, label]) => <option key={tag} value={tag}>{label}</option>)}
+        </select>
+        <select aria-label="待补题目判定状态" value={status} onChange={event => update({ status: event.target.value })}>
+          <option value="">全部判定状态</option>
+          <option value="settled">无待判提交</option>
+          <option value="pending">有待判提交</option>
         </select>
         <select aria-label="待补题目排序" value={sort} onChange={event => update({ sort: event.target.value })}>
           <option value="recent">最近尝试优先</option>
@@ -204,17 +190,18 @@ export const Records = memo(function Records({ filter, onFilter, onChoose, revis
         <button className="button small" onClick={() => onFilter({ ...initialFilter, type })}>重置</button>}
     </div>
     {current?.type === "backlog" && <p className="backlog-summary muted" role="status">
-      共 {current.total} 道待补题 · 按题去重，排除判定中和 SKIPPED。同步到 AC 后自动移出。
+      共 {current.total} 道待补题 · 判定中和 SKIPPED 不计入有效提交。同步到 AC 后自动移出。
     </p>}
     {error && <p role="alert" className="notice">{error} <button className="button small"
-      onClick={() => setRetry(n => n + 1)}>重试</button></p>}
+      onClick={retry}>重试</button></p>}
     {!current && !error && <p className="muted empty" role="status">正在读取记录…</p>}
     {current && (current.entries.length ? <RecordList page={current} onChoose={onChoose}/> :
-      <p className="muted empty">{filtered ? "没有符合条件的记录。" :
+      <p className="muted empty">{type === "reviews" && status === "pending" && !q ? "目前没有正在处理的复盘。切换到「全部状态」可查看已完成的结果。" :
+        filtered ? "没有符合条件的记录。" :
         type === "backlog" ? "已同步的记录中没有待补题。" : "暂无记录。"}</p>)}
     {(page > 1 || current?.more) && <nav className="record-pages" aria-label="历史记录分页">
       <button className="button small" disabled={page === 1} onClick={() => changePage(page - 1)}>上一页</button>
-      <span aria-live="polite">第 {page} 页</span>
+      <span aria-live="polite">第 {page} 页{current?.type === "backlog" && current.lastPage ? ` / 共 ${current.lastPage} 页` : ""}</span>
       <button className="button small" disabled={!current?.more} onClick={() => changePage(page + 1)}>下一页</button>
     </nav>}
   </section>;

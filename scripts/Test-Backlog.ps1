@@ -85,13 +85,18 @@ VALUES (2001,1,1002,'A',now(),'C++','TIME_LIMIT_EXCEEDED'),
 '@
     $first = Invoke-RestMethod "$list&page=1"
     $last = Invoke-RestMethod "$list&page=2"
-    Assert-Result ($first.total -eq 21 -and $first.more -and $first.entries.Count -eq 20) 'First page mismatch.'
+    Assert-Result ($first.total -eq 21 -and $first.lastPage -eq 2 -and $first.more -and $first.entries.Count -eq 20) 'First page mismatch.'
     Assert-Result (-not $last.more -and $last.entries.Count -eq 1 -and $last.entries[0].contest -eq 1021) 'Unstable pagination.'
     $top = (Invoke-RestMethod "$list&page=1&sort=attempts").entries[0]
     Assert-Result ($top.contest -eq 1002 -and $top.attempts -eq 3 -and $top.verdict -eq 'RUNTIME_ERROR') 'Attempt grouping or tie-break failed.'
+    $judging = Invoke-RestMethod "$list&page=1&status=pending&topic=dp&q=1002a"
+    Assert-Result ($judging.total -eq 1 -and $judging.entries[0].pending -eq 1 -and $top.pending -eq 1) 'Pending submission lost or counted as a settled attempt.'
+    $settled = Invoke-RestMethod "$list&page=1&status=settled"
+    Assert-Result ($settled.total -eq 20 -and 1002 -notin $settled.entries.contest) 'Pending problem in settled list.'
     $unknown = (Invoke-RestMethod "$list&page=2&sort=difficulty").entries[0]
     Assert-Result ($unknown.contest -eq 3000 -and $null -eq $unknown.difficulty) 'Missing catalog entry lost.'
     $report = Invoke-RestMethod "$url/api/analytics"
+    Assert-Result ($report.practiceLinks.dp[0].pending -eq 1) 'Pending count differs between analytics and backlog.'
     Assert-Result ($report.total -eq 22 -and $report.solved -eq 1 -and $report.skills.Count -eq 20) 'Problem or topic deduplication failed.'
     foreach ($skill in $report.skills) {
         $tag = $skill.tag
@@ -109,6 +114,9 @@ VALUES (2001,1,1002,'A',now(),'C++','TIME_LIMIT_EXCEEDED'),
     Invoke-TestSql "UPDATE submissions SET verdict='OK' WHERE cf_submission_id=2003"
     $updated = Invoke-RestMethod "$list&page=1"
     Assert-Result ($updated.total -eq 20 -and -not $updated.more -and 1002 -notin $updated.entries.contest) 'New AC did not clear backlog.'
+    $removedPage = Invoke-RestMethod "$list&page=2"
+    Assert-Result ((Invoke-RestMethod "$list&page=1&status=pending").total -eq 0) 'AC retained in pending list.'
+    Assert-Result ($removedPage.lastPage -eq 1 -and $removedPage.entries.Count -eq 0) 'Removed page did not return the last available page.'
     Write-Output 'Backlog and analytics checks passed.'
     if ($IncludeReview) {
         Invoke-TestSql "UPDATE problems SET tags=ARRAY['dp','math'] WHERE contest_id=1001"

@@ -1,10 +1,23 @@
 import type { ModelSelection } from "./model";
 import type { Feedback, Variant } from "./PracticeFeedback";
-import type { Focus, Target } from "./ReviewFocus";
-import type { StatementInfo, StatementMirror } from "./Statement";
+import type { Focus, Target, scheduleLabels } from "./diagnosis";
+import type { StatementInfo, StatementMirror } from "./statementInfo";
+import type { AssignmentWindow } from "./followUpData";
 
-export type ReviewLocation = { id: string; position: number };
+export type { ReviewLocation } from "./diagnosis";
 export type SubmissionInfo = { id: string; verdict: string | null; hasSource: boolean };
+
+// A partial historical timeline cannot safely identify a first submission.
+// Do not drop malformed rows and silently promote a later one to first place.
+export function hasTimeline(value: unknown, total?: number): value is SubmissionInfo[] {
+  if (!Array.isArray(value) || (total != null && total !== value.length)) return false;
+  const ids = new Set<string>();
+  for (const row of value) {
+    if (typeof row?.id !== "string" || !row.id || ids.has(row.id)) return false;
+    ids.add(row.id);
+  }
+  return true;
+}
 
 export type Evidence = { submissionId?: string; quote: string; side?: "-" | "+"; line?: number; source?: "reflection" | "answer" };
 type Decision = {
@@ -14,7 +27,7 @@ type Decision = {
 export type Material = {
   statementInfo?: StatementInfo;
   practiceContext?: {
-    assignment?: Target & { outcome: Related["variantStatus"]; rating: number; attempts: number; pending?: number; origin?: string;
+    assignment?: Target & AssignmentWindow & { outcome: Related["variantStatus"]; rating: number; attempts: number; pending?: number; origin?: string;
       originPractice?: string; task?: string };
     previousChoice?: Target;
   };
@@ -69,13 +82,14 @@ export type ReviewState = {
   answerStart?: number;
   history: Related[];
   queueReviewAfter?: number | null;
+  queueRefreshAt?: number | null;
   focus?: Focus | null;
 };
 
 // A different skill can take the first slot when its spacing period ends,
 // even if that skill's panel isn't open or in this problem's history.
 export function nextReviewTime(review: ReviewState | null) {
-  return Math.min(review?.queueReviewAfter ?? Infinity,
+  return Math.min(review?.queueRefreshAt ?? Infinity, review?.queueReviewAfter ?? Infinity,
     ...(review?.history ?? []).map(entry => entry.reviewAfter ?? Infinity));
 }
 
@@ -94,12 +108,4 @@ export const reviewStates: Record<ReviewState["state"], string> = {
   idle: "", queued: "排队中", running: "分析中", diagnosis: "诊断",
   question: "需要补充", insufficient: "证据不足", failed: "分析未完成",
   cancelled: "已取消", cloud_unknown: "云端调用中断",
-};
-export const scheduleLabels = {
-  reviewing: "正在重新分析，暂缓安排补练",
-  ready: "可安排补练", pending: "先完成已布置的补练", complete: "本轮已完成，暂停追加",
-  spacing: "等待间隔复习",
-  reassess: "连续两道补练受阻，暂停追加",
-  topic_done: "已通过同主题题目", expired: "已超过 14 天补练期",
-  inactive: "历史诊断", superseded: "按同考点的较新诊断安排",
 };

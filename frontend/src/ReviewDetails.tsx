@@ -3,10 +3,11 @@ import { problemUrl } from "./api";
 import { ReviewSources } from "./ReviewSources";
 import { modelLabel, type ModelSelection } from "./model";
 import { PracticeFeedback, VariantAdvice } from "./PracticeFeedback";
-import { choiceLabels, targetLabel } from "./ReviewFocus";
-import { scheduleLabels, type ReviewLocation, type Material, type Related, type Evidence } from "./reviewState";
+import { choiceLabels, targetLabel, scheduleLabels } from "./diagnosis";
+import { hasTimeline, type ReviewLocation, type Material, type Related, type Evidence } from "./reviewState";
 import { topicLabels } from "./topics";
-import { statementOrigin } from "./Statement";
+import { statementOrigin } from "./statementInfo";
+import { submissionScope } from "./followUpData";
 
 const issueNames: Record<string, string> = {
   boundary_update: "区间边界更新", initialization: "初始化", state_transition: "状态转移",
@@ -16,14 +17,17 @@ const variantStatus: Record<Related["variantStatus"], string> = {
   unassigned: "待安排补练", assigned: "已安排补练", attempted: "补练已提交", accepted: "补练已 AC",
   skipped: "补练已跳过", blocked: "补练多次未通过", judging: "补练等待判题",
 };
-const submissionDate = new Intl.DateTimeFormat("zh-CN", { timeZone: "Asia/Shanghai", dateStyle: "short", timeStyle: "short" });
+const submissionDate = new Intl.DateTimeFormat("zh-CN", { timeZone: "Asia/Shanghai", dateStyle: "short", timeStyle: "medium" });
 
 export const Materials = memo(function Materials({ perception, id, position, model, previous, evidence }: ReviewLocation & {
   perception: Material; model?: ModelSelection | null; previous: boolean; evidence?: Evidence[];
 }) {
   const { truth, userReport, missing } = perception;
+  if (!truth || !userReport) return <p className="muted">历史分析材料不完整，无法还原当时的复盘输入。</p>;
   const { assignment, previousChoice } = perception.practiceContext ?? {};
   const { statement, submissions } = truth;
+  const timelineAvailable = hasTimeline(submissions?.timeline, submissions?.total);
+  const diffs = Array.isArray(submissions?.adjacentDiffs) ? submissions.adjacentDiffs : [];
   const statementLabel = statement?.source ? statementOrigin(statement.source) :
     perception.statementInfo?.state === "cached" ? "官方题面缓存" : "官方题面";
   const clipped = statement?.truncatedFields;
@@ -40,10 +44,14 @@ export const Materials = memo(function Materials({ perception, id, position, mod
       {assignment.pending ? ` · ${assignment.pending} 次待判` : ""}</p>}
     {assignment?.originPractice && <p>原题复盘建议　{assignment.originPractice}</p>}
     {assignment?.task && <p>本题检查任务　{assignment.task}</p>}
+    {assignment?.assignedAt != null && <p className="muted">
+      本次补练从北京时间 {submissionDate.format(assignment.assignedAt * 1000)} 布置后开始统计。
+      {assignment.reassignedAt != null && `该题已于 ${submissionDate.format(assignment.reassignedAt * 1000)} 再次布置，之后的提交单独统计。`}
+    </p>}
     {previousChoice && <p><strong>上次复盘的补练方向</strong>　{targetLabel(previousChoice)} · {choiceLabels[previousChoice.source]}</p>}
-    <p><strong>提交事实</strong>　{submissions.total} 次提交，{submissions.withSource} 份原始源码，
-      {submissions.adjacentDiffs.length} 段相邻改动</p>
-    {truth.tags.length > 0 && <p>题目标签　{truth.tags.join("、")}</p>}
+    {timelineAvailable ? <p><strong>提交事实</strong>　{submissions.total} 次提交，{submissions.withSource} 份原始源码，
+      {diffs.length} 段相邻改动</p> : <p className="muted">历史提交时间线不完整，无法核对首次提交和首次 AC。</p>}
+    {Array.isArray(truth.tags) && truth.tags.length > 0 && <p>题目标签　{truth.tags.join("、")}</p>}
     {statement && <details>
       <summary>{statementLabel}{statement.truncated ? "（节选）" : ""}</summary>
       {statement.truncated && !clipped && !statement.omittedExamples &&
@@ -52,7 +60,7 @@ export const Materials = memo(function Materials({ perception, id, position, mod
       <p className="review-text"><strong>输入{clipped?.includes("input") && "（节选）"}</strong>　{statement.input}</p>
       <p className="review-text"><strong>输出{clipped?.includes("output") && "（节选）"}</strong>　{statement.output}</p>
       {!!statement.omittedExamples && <p className="muted">此次复盘省略了 {statement.omittedExamples} 组样例，仅展示发送给模型的完整样例。</p>}
-      {statement.examples.map((example, index) => <div key={index}>
+      {Array.isArray(statement.examples) && statement.examples.map((example, index) => <div key={index}>
         <strong>样例 {example.sampleNumber ?? index + 1}</strong>
         <p>输入</p><pre>{example.input}</pre>
         <p>输出</p><pre>{example.output}</pre>
@@ -60,22 +68,26 @@ export const Materials = memo(function Materials({ perception, id, position, mod
       {statement.note && <p className="review-text"><strong>备注{clipped?.includes("note") && "（节选）"}</strong>　{statement.note}</p>}
       <p><a href={statement.url} target="_blank" rel="noreferrer">查看 Codeforces 原题</a></p>
     </details>}
-    <ul className="review-timeline">{submissions.timeline.map((entry) => <li key={entry.id}>
-      #{entry.id} · {submissionDate.format(entry.time * 1000)} · {entry.verdict ?? "判定中"}
-      {entry.hasSource ? " · 有源码" : ""}
-    </li>)}</ul>
-    {submissions.adjacentDiffs.map((item) => <details key={item.after}>
+    {timelineAvailable && <ul className="review-timeline">{submissions.timeline.map(entry => {
+      const dated = Number.isFinite(entry.time) && Number.isFinite(new Date(entry.time * 1000).getTime());
+      const scope = dated ? submissionScope(entry.time, assignment) : "";
+      return <li key={entry.id}>
+        #{entry.id} · {dated ? submissionDate.format(entry.time * 1000) : "时间未知"} · {entry.verdict ?? "判定中"}
+        {entry.hasSource ? " · 有源码" : ""}{scope && " · " + scope}
+      </li>;
+    })}</ul>}
+    {diffs.map((item) => <details key={item.after}>
       <summary>#{item.before} 到 #{item.after} 的相邻改动{item.truncated ? "（节选）" : ""}</summary>
       <pre>{item.diff}</pre>
     </details>)}
-    <ReviewSources id={id} position={position} submissions={submissions} evidence={evidence} />
+    {timelineAvailable && <ReviewSources id={id} position={position} submissions={submissions} evidence={evidence} />}
     {userReport.reflection && <p className="review-text"><strong>用户自述</strong>　{userReport.reflection}</p>}
     {userReport.answers?.map((entry, index) => <div key={index}>
       <strong>分析采用的追问 {index + 1}</strong>　{entry.question}
       <p className="review-text">{entry.answer}</p>
     </div>)}
     {userReport.knownStatement && <p className="review-text"><strong>补充题面</strong>　{userReport.knownStatement}</p>}
-    {missing.length > 0 && <p><strong>缺失信息</strong>　{missing.join("、")}</p>}
+    {Array.isArray(missing) && missing.length > 0 && <p><strong>缺失信息</strong>　{missing.join("、")}</p>}
   </details>;
 });
 

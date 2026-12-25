@@ -164,6 +164,39 @@ void competingNotes() {
           "temporary holds prevented forming a group");
 }
 
+void constrainedAlternatives() {
+    const PracticePlan plan{1200,1200};
+    FocusQueue queue{{
+        {1,1,101,"dp",41,"transition",true},
+        {1,2,102,"dp",42,"states",true,Feedback{2,1,20,"A",1200,3,"blocked"}},
+    }, {"transition","states"}, {101,102}};
+    auto shared = problem(1,1200);
+    shared.skills.insert("states");
+    auto alternate = problem(2,1300,false);
+    alternate.skills.insert("states");
+    std::vector<Candidate> pool{shared, alternate, problem(3,1200), problem(4,1200,false)};
+    const auto checkPair = [&] {
+        const auto focus = planFocus(pool,plan,{},queue);
+        check(focus.matches[0] && focus.matches[1] && pool[focus.matches[0]->candidate].id == 3 &&
+              pool[focus.matches[1]->candidate].id == 1, "an unusable alternative hid the only eligible variant");
+        check(chooseFour(pool,plan,{},queue).problems.front().id == 3, "first slot disagreed with preview");
+    };
+    checkPair();
+    pool[1].rating = 1200;
+    pool[1].tried = true;
+    queue.notes[1].diagnosisRun = 0;
+    checkPair();
+    pool[1].tried = false;
+    pool[1].skills.insert("prefix");
+    queue.notes.insert(queue.notes.begin(), FocusNote{1,3,103,"dp",43,"prefix",true});
+    for (int pass = 0; pass < 2; ++pass) {
+        const auto focus = planFocus(pool,plan,{},queue);
+        check(focus.held.size() == 3 && pool[focus.next->candidate].id == 2,
+              "an earlier assignment did not update scarcity");
+        std::reverse(pool.begin(),pool.end());
+    }
+}
+
 void competingSuggestions() {
     const PracticePlan plan{1200,1200};
     FocusQueue queue{{
@@ -204,6 +237,7 @@ int main() {
         reservations();
         competingNotes();
         competingSuggestions();
+        constrainedAlternatives();
     } catch (const std::exception &error) {
         std::cerr << error.what() << '\n';
         return 1;

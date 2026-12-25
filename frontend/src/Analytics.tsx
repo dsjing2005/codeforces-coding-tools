@@ -1,8 +1,10 @@
 import { memo, useState } from "react";
 import { useSnapshot } from "./api";
-import { FollowUps, type FollowUp, type FollowUpNavigation } from "./FollowUps";
-import { Radar, SkillReport, type BacklogNavigation } from "./SkillReport";
-import { percent, duration, firstSamples, summarize, type ActivityDay, type Counts,
+import { FollowUps } from "./FollowUps";
+import type { FollowUp, FollowUpNavigation } from "./followUpData";
+import { Radar, SkillReport, SkillTable } from "./SkillReport";
+import type { BacklogNavigation } from "./SkillProfile";
+import { percent, duration, firstSamples, summarize, trendIndex, type ActivityDay, type Counts,
   type Summary, type Skill, type UnsolvedProblem } from "./analyticsData";
 import "./analytics.css";
 
@@ -31,7 +33,7 @@ function Trends({ data }: { data: Report }) {
   const x = (i:number) => series.length === 1 ? 265 : 62 + 414*i/(series.length-1);
   const y = (v:number) => 197-168*(v-min)/(max-min);
   const unit = [""," 题"," 分钟","%"][mode];
-  const active = Math.min(index ?? series.length-1,series.length-1);
+  const active = trendIndex(series, index);
   const current = series[active];
   const path = series.map(({value},i) => value === null ? "" :
     (series[i-1]?.value == null ? "M" : "L") + x(i) + "," + y(value)).join(" ");
@@ -58,6 +60,7 @@ function Trends({ data }: { data: Report }) {
         }} />
       </svg>
       <input aria-label="选择趋势日期" type="range" min={0} max={series.length-1} value={active}
+        aria-valuetext={current.label + " " + (current.value === null ? "暂无样本" : current.value+unit)}
         onChange={e => setIndex(+e.target.value)} />
       <p className="trend-value"><strong>{current.value === null ? "暂无样本" : current.value+unit}</strong>
         {current.label} {current.detail}</p>
@@ -89,7 +92,7 @@ function Activity({ data, onViewDay }: ReportProps) {
   const previousDays = history.slice(-2 * period, -period);
   const current = summarize(days);
   const previous = summarize(previousDays);
-  const focus = days.find(day => day.day === (selected ?? hovered)) ?? days[days.length - 1];
+  const focus = days.find(day => day.day === (hovered ?? selected)) ?? days[days.length - 1];
   const dates = (range: ActivityDay[]) => range[0].day.slice(5) + " 至 " + range[range.length - 1].day.slice(5);
   return <section className="panel activity">
     <div className="section-heading">
@@ -112,13 +115,14 @@ function Activity({ data, onViewDay }: ReportProps) {
         {[0, 1, 2, 3, 4].map(n => <i key={n} data-count={n}/>)}
       </span> 4+ 题</small>
     </div>
-    <div className="heat-grid" data-period={period} role="group" aria-label="每日尝试题数，使用左右方向键切换日期">
+    <div className="heat-grid" data-period={period} role="group" aria-label="每日尝试题数，使用左右方向键切换日期"
+      onPointerLeave={() => setHovered(null)}>
       {days.map(({day, total, solved}, index) =>
       <button key={day} aria-pressed={day === focus.day}
         tabIndex={day === focus.day ? 0 : -1}
         aria-label={day + "，尝试 " + total + " 题，首次通过 " + solved + " 题"}
         data-count={Math.min(total, 4)} data-month={day.endsWith("-01") || undefined}
-        onFocus={() => select(day)}
+        onFocus={() => { setHovered(null); select(day); }}
         onKeyDown={event => {
           const positions: Record<string, number> = {
             ArrowLeft: index - 1, ArrowRight: index + 1, Home: 0, End: days.length - 1,
@@ -166,6 +170,7 @@ function Profile({ data, onViewDay, onViewBacklog, ...navigation }: ReportProps 
       {metrics.map(([label,value,hint]) => <div key={label}><span>{label}</span><strong>{value}</strong><small>{hint}</small></div>)}
     </section>
     {!data.total && <p className="muted">暂无可统计的已判定题目。同步提交记录后可查看能力画像。</p>}
+    <SkillReport skills={data.skills} links={data.practiceLinks} onViewBacklog={onViewBacklog}/>
     <div className="analysis-grid">
       <Activity data={data} onViewDay={onViewDay}/>
       <Trends data={data}/>
@@ -173,7 +178,7 @@ function Profile({ data, onViewDay, onViewBacklog, ...navigation }: ReportProps 
       <Difficulty data={data}/>
     </div>
     {data.followUps.length > 0 && <FollowUps items={data.followUps} {...navigation}/>}
-    <SkillReport skills={data.skills} links={data.practiceLinks} onViewBacklog={onViewBacklog}/>
+    <SkillTable skills={data.skills}/>
   </div>;
 }
 

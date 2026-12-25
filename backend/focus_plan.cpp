@@ -31,6 +31,11 @@ auto focusScore(const Candidate &c, int target, const Coverage &coverage, const 
 
 using Index = std::map<std::string, std::vector<std::size_t>>;
 
+bool eligibleFor(const Candidate &candidate, const FocusNote &note) {
+    if (candidate.id == note.problem || (note.isRetry() && candidate.tried)) return false;
+    return !note.feedback || !note.feedback->needsSupport() || candidate.rating <= note.feedback->rating;
+}
+
 // Index only requested skills and tags. A multi-tag problem may be offered in
 // several lists, but only one note can claim it during the current plan.
 void indexPool(const std::vector<Candidate> &pool, const FocusQueue &queue, int target,
@@ -77,11 +82,18 @@ FocusPlan planFocus(const std::vector<Candidate> &candidates, const PracticePlan
     const int target = plan.target;
     Index skills, topics;
     if (!queue.notes.empty()) indexPool(candidates, queue, target, skills, topics);
-    // Break otherwise comparable ties before rotation consumes another
-    // diagnosis's sole marked exercise. Never override feedback or model rank.
-    std::set<std::size_t> scarce;
-    for (const auto &[key, options] : skills) {
-        if (options.size() == 1) scarce.insert(options.front());
+    // A later note may have a tighter difficulty cap or require a fresh problem.
+    // Track its actual alternatives as earlier notes claim shared exercises.
+    std::vector<std::size_t> remaining(queue.notes.size());
+    std::map<std::size_t, std::vector<std::size_t>> interested;
+    for (std::size_t n = 0; n < queue.notes.size(); ++n) {
+        const auto &note = queue.notes[n];
+        if (note.skill.empty()) continue;
+        for (const auto i : skills.at(note.skill)) {
+            if (!eligibleFor(candidates[i], note)) continue;
+            interested[i].push_back(n);
+            ++remaining[n];
+        }
     }
     for (const bool matchSkill : {true, false}) {
         const auto &index = matchSkill ? skills : topics;
@@ -97,16 +109,20 @@ FocusPlan planFocus(const std::vector<Candidate> &candidates, const PracticePlan
                 if (window == standardWindow && std::abs(aim - target) > window) continue;
                 const auto score = [&](std::size_t index) {
                     const auto &c = candidates[index];
+                    const auto other = interested.find(index);
+                    const bool scarce = matchSkill && other != interested.end() &&
+                        std::any_of(other->second.begin(), other->second.end(), [&](std::size_t owner) {
+                            return owner != n && !result.matches[owner] && remaining[owner] == 1;
+                        });
                     return std::make_tuple(feedback ? std::abs(c.rating - aim) : 0,
                                            focusScore(c, target, coverage, note.topic,
                                                       matchSkill ? suggestionRank(note, c) : unranked,
-                                                      matchSkill && scarce.count(index)));
+                                                      scarce));
                 };
                 std::optional<std::size_t> best;
                 for (const auto i : options->second) {
                     const auto &c = candidates[i];
-                    if (c.id == note.problem || (note.isRetry() && c.tried) ||
-                        (feedback && feedback->needsSupport() && c.rating > feedback->rating) ||
+                    if (!eligibleFor(c, note) ||
                         std::abs(c.rating - target) > window ||
                         (window == standardWindow && std::abs(c.rating - aim) > window)) continue;
                     if (result.held.count(c.id)) {
@@ -120,6 +136,9 @@ FocusPlan planFocus(const std::vector<Candidate> &candidates, const PracticePlan
                 result.matches[n] = match;
                 result.contended.erase(n);
                 result.held.insert(candidates[*best].id);
+                if (matchSkill) {
+                    for (const auto owner : interested.at(*best)) --remaining[owner];
+                }
                 if (!result.next) result.next = match;
             }
         }

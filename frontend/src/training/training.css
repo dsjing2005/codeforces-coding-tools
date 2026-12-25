@@ -1,0 +1,56 @@
+.training, .training-case { display:grid; grid-template-columns:minmax(0,1fr); gap:16px; }
+.training { container-type:inline-size; font-variant-numeric:tabular-nums; }
+.training .panel { padding:22px 24px; min-width:0; overflow-wrap:anywhere; }
+.training small { color:var(--muted); font-size:.83rem; line-height:1.65; }
+.training p { line-height:1.8; margin:10px 0; font-size:.94rem; }
+.training .notice { margin:0; }
+.training-controls, .training .section-heading { display:flex; align-items:center; gap:10px; flex-wrap:wrap; }
+.training-controls select { flex:1; min-width:0; max-width:100%; border:1px solid #cdd6e2; border-radius:8px;
+  padding:8px 10px; font-size:.9rem; color:#233b59; background:white; text-overflow:ellipsis; }
+.training h3, .training h4 { margin:0; line-height:1.6; font-size:1rem; }
+.training h3 { display:flex; align-items:center; gap:9px; }
+.training h3 span { font-size:.8rem; color:#176d67; background:#e2f4f1; padding:4px 8px; border-radius:8px; }
+.training-overview h2 { font-size:1.28rem; }
+.training-steps { list-style:none; margin:18px 0 0; padding:0; display:grid; grid-template-columns:repeat(3,minmax(0,1fr));
+  border-radius:10px; background:#f4f7fb; }
+.training-steps li { position:relative; padding:16px 25px 16px 18px; }
+.training-steps li + li::before { content:"›"; position:absolute; top:50%; left:-5px; transform:translateY(-55%);
+  color:#8fa1b8; font-size:1.7rem; }
+.training-steps strong { display:block; margin-top:4px; line-height:1.5; font-size:.96rem; }
+.training .improved { color:#126d62; }
+.training-stage { display:grid; grid-template-columns:155px minmax(0,1fr); align-items:start; gap:20px; }
+.training-meta,.training-evidence { display:flex; flex-wrap:wrap; gap:8px; font-size:.82rem; margin:12px 0 0; padding:0; }
+.training-meta span { color:#235087; background:#eef4fe; border-radius:5px; padding:4px 8px; }
+.training-evidence { list-style:none; color:#405573; }
+.training-evidence li { border:1px solid var(--line); border-radius:6px; line-height:1.7; padding:5px 10px; }
+.training-evidence q,.training-evidence code { margin-left:8px; }
+.training-evidence code { color:#203957; font-size:.85rem; }
+.training-attempts { list-style:none; display:flex; flex-wrap:wrap; gap:10px 24px; margin:14px 0; padding:0; }
+.training-attempts li { flex:1 1 135px; position:relative; padding:10px 14px; border:1px solid var(--line);
+  border-radius:9px; background:#fbfcfe; }
+.training-attempts b { display:block; margin-top:3px; font-size:.94rem; }
+.training-attempts li + li::before { content:"→"; position:absolute; top:50%; left:-21px; transform:translateY(-50%); color:#62809e; }
+.training-exercise { border-top:1px solid var(--line); margin-top:14px; padding-top:14px; }
+.training-exercise p { font-size:.9rem; margin:6px 0; }
+.training-exercise .section-heading:last-child { margin-top:8px; }
+.training-chart { background:#f5f8fc; padding:16px; margin:14px 0 10px; border-radius:10px; font-size:.86rem; }
+.training-bar { display:grid; align-items:center; grid-template-columns:3em minmax(0,1fr) 4.5em; gap:8px; margin-top:12px; }
+.training-bar strong { text-align:right; }
+.training-bar div { background:#e1e8f0; height:10px; border-radius:6px; overflow:hidden; }
+.training-bar i { display:block; height:100%; background:#547ab3; }
+.training-bar:last-child i { background:#208679; }
+.training summary { cursor:pointer; color:#264c91; font-size:.9rem; margin-top:14px; }
+@container (max-width:760px) {
+  .training-stage { grid-template-columns:minmax(0,1fr); gap:12px; }
+  .training .panel { padding:16px; }
+  .training-controls select { flex-basis:100%; order:1; }
+}
+@container (max-width:540px) {
+  .training-attempts { display:grid; grid-template-columns:minmax(0,1fr); gap:5px; }
+  .training-attempts li { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:5px; }
+  .training-attempts li + li::before { display:none; }
+  .training-steps { grid-template-columns:minmax(0,1fr); padding:8px 0; }
+  .training-steps li { display:grid; grid-template-columns:7em minmax(0,1fr); gap:6px; padding:7px 12px; }
+  .training-steps li + li::before { display:none; }
+  .training-steps strong { font-size:.86rem; margin:0; }
+}

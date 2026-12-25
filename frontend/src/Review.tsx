@@ -4,7 +4,8 @@ import { Materials, PracticePreview, ReviewHistory } from "./ReviewDetails";
 import { ReviewDecision } from "./ReviewDecision";
 import { evidenceChanges, ReviewEvidence, ReviewSupplement } from "./ReviewEvidence";
 import { ReviewFocus } from "./ReviewFocus";
-import { reviewQueueChanged, reviewStates, scheduleLabels, type ReviewLocation } from "./reviewState";
+import { scheduleLabels } from "./diagnosis";
+import { reviewQueueChanged, reviewStates, type ReviewLocation } from "./reviewState";
 import { useReview } from "./useReview";
 import { draftValues, useReviewDraft, type Draft } from "./useReviewDraft";
 import { StatementStatus } from "./Statement";
@@ -17,8 +18,9 @@ function ReviewContent({ id, position, contest, nextModel, draft, updateDraft, s
   draft: Draft; updateDraft: (next: Draft) => void; storageError: boolean; expanded: boolean;
 }) {
   const [saved, setSaved] = useState(false);
-  const { review, busy, error, pending, read, checkStatement, cancel, stopFollowUp, submitReview } =
+  const { review, busy, unconfirmed, error, pending, read, checkStatement, cancel, stopFollowUp, submitReview } =
     useReview({ id, position, expanded, revision });
+  const writeDisabled = busy || unconfirmed;
   const previous = useRef(review);
   useEffect(() => {
     if (review && reviewQueueChanged(previous.current, review)) onQueueChange(position);
@@ -61,7 +63,8 @@ function ReviewContent({ id, position, contest, nextModel, draft, updateDraft, s
   const canCancel = review.attempt && pending && !review.cloudStarted &&
     (review.state === "queued" || review.model?.source === "deepseek");
   return <div className="review-content">
-    {error && <p className="notice" role="alert">{error} <button type="button" disabled={busy}
+    {error && <p className="notice" role="alert">{error}
+      {unconfirmed && " 已暂停提交，草稿仍可编辑。"} <button type="button" disabled={busy}
       className="button small" onClick={() => void read()}>刷新复盘</button></p>}
     {Object.keys(draft).length > 0 && <div className="draft-bar">
       <span role="status">{storageError ? "浏览器无法暂存草稿，请及时保存。" : "草稿已暂存于当前标签页"}</span>
@@ -102,24 +105,24 @@ function ReviewContent({ id, position, contest, nextModel, draft, updateDraft, s
           placeholder="哪些步骤已经会了？具体卡在哪一步？例如：我能写出二分判定，但不知道什么时候保留 mid。"
           onChange={event => edit("reflection", review.reflection, event.target.value)} />
       </label>
-      {review.statementInfo && <StatementStatus info={review.statementInfo} busy={pending || busy} onCheck={checkStatement} />}
+      {review.statementInfo && <StatementStatus info={review.statementInfo} busy={pending || writeDisabled} onCheck={checkStatement} />}
       <ReviewSupplement review={review} draft={draft.statement?.text} disabled={busy || pending}
         onEdit={text => edit("statement", review.statement, text)} />
       <div className="action-inline">
-        <button className="button small primary" disabled={busy || pending || conflict}>
+        <button className="button small primary" disabled={writeDisabled || pending || conflict}>
           {pending ? progress : retryLocal ? "改用本地 Qwen 重试" : canRetryLocally ? "用 DeepSeek 重试" : "保存并分析"}</button>
-        {canCancel && <button type="button" className="button small" disabled={busy}
+        {canCancel && <button type="button" className="button small" disabled={writeDisabled}
           onClick={() => void cancel()}>取消复盘</button>}
-        {canRetryLocally && !retryLocal && <button type="button" className="button small" disabled={busy || conflict}
+        {canRetryLocally && !retryLocal && <button type="button" className="button small" disabled={writeDisabled || conflict}
           onClick={() => void submit("retryLocal", statement, reflection)}>改用本地 Qwen 重试</button>}
-        <button type="button" className="button small subtle" disabled={busy || pending || changedNote || reflection === review.reflection}
+        <button type="button" className="button small subtle" disabled={writeDisabled || pending || changedNote || reflection === review.reflection}
           onClick={() => void submit("save", reflection)}>只保存想法</button>
         {saved && <span className="muted" role="status">已保存</span>}
       </div>
     </form>
     {!pending && <ReviewDecision review={review} contest={contest} />}
     {review.focus && !pending && <>
-      <ReviewFocus focus={review.focus} disabled={busy || conflict} onStop={stopFollowUp} />
+      <ReviewFocus focus={review.focus} disabled={writeDisabled || conflict} onStop={stopFollowUp} />
       {chosen && <PracticePreview entry={chosen} />}
       {chosen && chosen.schedule !== "ready" && <p className="muted">{scheduleLabels[chosen.schedule]}</p>}
     </>}
@@ -130,7 +133,7 @@ function ReviewContent({ id, position, contest, nextModel, draft, updateDraft, s
       onChange={event => edit("answer", questionKey, event.target.value)} /></label>
       {draft.reflection && <small className="muted">提交回答时使用已保存的想法。如需改写想法，请点击「保存并分析」。</small>}
       {draft.statement && <small className="muted">提交回答时将一并保存更新后的补充题面。</small>}
-      <button className="button small" disabled={busy || !answer.trim() || Boolean(changedStatement)}>提交答案并重新分析</button>
+      <button className="button small" disabled={writeDisabled || !answer.trim() || Boolean(changedStatement)}>提交答案并重新分析</button>
     </form>}
     {review.answers?.length ? <details className="review-materials"><summary>已保存的追问与回答</summary>
       {review.answers.map((entry, index) => <div key={index}><strong>{entry.question}</strong>

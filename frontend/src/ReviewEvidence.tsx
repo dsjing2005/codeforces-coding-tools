@@ -1,12 +1,12 @@
-import type { ReviewState, SubmissionInfo } from "./reviewState";
-import { statementGaps, statementOrigin } from "./Statement";
+import { hasTimeline, type ReviewState, type SubmissionInfo } from "./reviewState";
+import { statementGaps, statementOrigin } from "./statementInfo";
 
 // Only cloud reviews retain the full text. A clipped local excerpt must never
 // be offered as a replacement for the shared supplement.
 function previousSupplement(review: ReviewState) {
   if (review.perceptionModel?.source !== "deepseek") return undefined;
-  const text = review.perception?.userReport.knownStatement;
-  return text !== review.statement ? text : undefined;
+  const text = review.perception?.userReport?.knownStatement;
+  return typeof text === "string" && text !== review.statement ? text : undefined;
 }
 
 export function ReviewSupplement({ review, draft, disabled, onEdit }: {
@@ -15,12 +15,12 @@ export function ReviewSupplement({ review, draft, disabled, onEdit }: {
   const previous = previousSupplement(review);
   const info = review.statementInfo;
   const missing = info?.state === "unavailable" || info?.state === "fallback" || statementGaps(info) ||
-    review.perception?.truth.statement?.truncated ||
-    (review.perception && info?.state === "unchecked") || (review.perception?.truth.statement === null && !info);
+    review.perception?.truth?.statement?.truncated ||
+    (review.perception && info?.state === "unchecked") || (review.perception?.truth?.statement === null && !info);
   if (!missing && !review.statement && draft === undefined && !previous) return null;
   return <>
     <label>补充题面（可选）
-      {review.perception?.truth.statement?.truncated &&
+      {review.perception?.truth?.statement?.truncated &&
         <small className="muted">上次分析使用了题面节选，可在这里补充被省略的约束或样例。</small>}
       <textarea rows={2} value={draft ?? review.statement} maxLength={4000} disabled={disabled}
         onChange={event => onEdit(event.target.value)}
@@ -59,9 +59,9 @@ function submissionChanges(before: SubmissionInfo[], now: SubmissionInfo[]) {
 
 export function evidenceChanges(review: ReviewState) {
   const previous = review.perception;
-  if (!previous) return [];
+  if (!previous?.truth) return [];
   const { submissions, statement } = previous.truth;
-  const changes = submissions.timeline && review.currentSubmissions
+  const changes = hasTimeline(submissions?.timeline, submissions?.total) && review.currentSubmissions
     ? submissionChanges(submissions.timeline, review.currentSubmissions) : [];
   const state = review.statementInfo?.state;
   const source = review.statementInfo?.source ?? "luogu";

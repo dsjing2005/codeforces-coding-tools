@@ -5,47 +5,6 @@
 #include <drogon/utils/Utilities.h>
 
 namespace review {
-namespace {
-
-JsonValue issueHistory(Database &db, std::int64_t problem, std::int64_t originRun) {
-    return queryJson(db, R"(
-        WITH diagnoses AS MATERIALIZED (
-            SELECT * FROM diagnostic_follow_ups WHERE profile_id=1
-        )
-        SELECT jsonb_build_object(
-            'history',coalesce(jsonb_agg(to_jsonb(x) ORDER BY x.origin DESC,x."runId" DESC),'[]'::jsonb),
-            'queueReviewAfter',CASE WHEN bool_or(x.schedule='ready') THEN
-                (SELECT extract(epoch FROM min(review_after)) FROM diagnoses WHERE schedule='spacing') END
-        ) FROM (
-            SELECT d.topic,d.issue_key AS "issueKey",p.title AS "problem",p.contest_id AS "contest",
-                choice.skill_label AS "skillLabel", variant_skill.label AS "variantSkillLabel",
-                choice.choice_source AS "choiceSource",d.run_id=$2 AS origin,
-                p.problem_index AS "index",d.session_id::text AS "session",d.position,d.run_id AS "runId",
-                coalesce(d.outcome,'unassigned') AS "variantStatus",d.accepted_variants AS "acceptedVariants",
-                d.schedule,d.round_accepted AS "roundAccepted",
-                CASE WHEN d.schedule='spacing' THEN extract(epoch FROM d.review_after) END AS "reviewAfter",
-                choice.choice_source='manual' AS manual,
-                CASE WHEN run.model_source IS NOT NULL AND run.model_name IS NOT NULL
-                     THEN jsonb_build_object('source',run.model_source,'name',run.model_name) END AS model,
-                vp.contest_id AS "variantContest",vp.problem_index AS "variantIndex",vp.title AS "variantTitle"
-            FROM diagnoses d
-            JOIN practice_review_runs run ON run.id=d.run_id
-            JOIN problems p ON p.id=d.problem_id
-            JOIN diagnostic_choices choice ON choice.run_id=d.run_id
-            LEFT JOIN practice_skills variant_skill ON variant_skill.skill_key=d.variant_skill
-            LEFT JOIN problems vp ON vp.id=d.variant_problem_id
-            WHERE d.run_id=$2 OR EXISTS (
-                SELECT 1 FROM diagnostic_memory own WHERE own.profile_id=d.profile_id AND own.problem_id=$1
-                    AND own.topic=d.topic AND (own.skill_key=d.skill_key OR
-                        (own.skill_key IS NULL AND d.skill_key IS NULL AND own.issue_key=d.issue_key))
-            )
-            -- Keep the requested problem in the history even for a frequently seen skill.
-            ORDER BY (d.run_id=$2) DESC,(d.problem_id=$1) DESC,d.run_id DESC LIMIT 16
-        ) x
-    )", problem, originRun);
-}
-
-}  // namespace
 
 JsonValue status(Database &db, StatementService &statements, std::int64_t session, int position,
                  const std::string &pendingAttempt) {
@@ -90,9 +49,10 @@ JsonValue status(Database &db, StatementService &statements, std::int64_t sessio
     state["statement"] = item["statement"];
     state["currentSubmissions"] = currentSubmissions(db, item["problemId"].asInt64());
     state["statementInfo"] = statements.inspect(item["problemId"].asInt64());
-    auto history = issueHistory(db, item["problemId"].asInt64(), item["originRun"].asInt64());
+    auto history = queryJson(db, "SELECT review_issue_history($1::bigint,$2::integer)", session, position);
     state["history"] = std::move(history["history"]);
     state["queueReviewAfter"] = history["queueReviewAfter"];
+    state["queueRefreshAt"] = history["queueRefreshAt"];
     addPracticePreviews(db, state["history"]);
     return state;
 }
@@ -103,7 +63,7 @@ JsonValue reviewSource(Database &db, std::int64_t session, int position, std::in
     const auto rows = db.execSqlSync(R"(
         SELECT replace(encode(code.source_bytes,'base64'),chr(10),'')
         FROM practice_items i JOIN practice_sessions s ON s.id=i.session_id AND s.profile_id=1
-        JOIN submissions x ON x.problem_id=i.problem_id AND x.profile_id=s.profile_id
+        JOIN resolved_submissions x ON x.problem_id=i.problem_id AND x.profile_id=s.profile_id
         JOIN submission_sources code ON code.cf_submission_id=x.cf_submission_id
         WHERE i.session_id=$1 AND i.position=$2::integer AND x.cf_submission_id=$3
           AND EXISTS (

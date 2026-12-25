@@ -11,7 +11,7 @@ JsonValue itemContext(Database &db, std::int64_t session, int position) {
     auto item = queryJson(db, R"(
         SELECT jsonb_build_object('problemId',p.id,'contest',p.contest_id,'index',p.problem_index,
             'title',p.title,'tags',to_jsonb(p.tags),'reflection',i.reflection,
-            'session',i.session_id,'position',i.position,'originRun',coalesce(i.focus_diagnosis_run_id,0),
+            'session',i.session_id,'position',i.position,
             'statement',coalesce(t.statement,''),'answers',coalesce(r.answers,'[]'::jsonb),
             'answerStart',coalesce(r.answer_start,0))
         FROM practice_items i JOIN practice_sessions s ON s.id=i.session_id AND s.profile_id=1
@@ -31,7 +31,7 @@ namespace {
 auto submissionRows(Database &db, std::int64_t problemId, bool includeCode) {
     return db.execSqlSync(R"(
         WITH accepted AS (
-            SELECT submitted_at,cf_submission_id FROM submissions
+            SELECT submitted_at,cf_submission_id FROM resolved_submissions
             WHERE profile_id=1 AND problem_id=$1 AND verdict='OK'
             ORDER BY submitted_at,cf_submission_id LIMIT 1
         )
@@ -39,7 +39,7 @@ auto submissionRows(Database &db, std::int64_t problemId, bool includeCode) {
                coalesce(x.verdict,'') AS verdict,x.programming_language,
                s.cf_submission_id IS NOT NULL AS has_source,
                CASE WHEN $2::boolean THEN coalesce(replace(encode(s.source_bytes,'base64'),chr(10),''),'') END AS source
-        FROM submissions x LEFT JOIN submission_sources s ON s.cf_submission_id=x.cf_submission_id
+        FROM resolved_submissions x LEFT JOIN submission_sources s ON s.cf_submission_id=x.cf_submission_id
         LEFT JOIN accepted a ON true
         WHERE x.profile_id=1 AND x.problem_id=$1
           AND x.verdict IS DISTINCT FROM 'SKIPPED'
@@ -65,12 +65,13 @@ JsonValue practiceContext(Database &db, std::int64_t session, int position) {
         SELECT jsonb_build_object('topicOptions',practice_topics(),
           'practice',jsonb_strip_nulls(jsonb_build_object(
             'assignment',CASE WHEN v.session_id IS NOT NULL THEN jsonb_build_object(
-                'topic',v.topic,'skillKey',v.focus_skill,'skillLabel',k.label,
+                'topic',v.topic,'skillKey',v.focus_skill,'skillLabel',v.skill_label,
                 'outcome',v.outcome,'attempts',v.attempts,'pending',v.pending,'rating',v.recommended_rating,
-                'originPractice',s.recommendation#>>'{origin,practice}',
-                'task',coalesce(s.recommendation#>>'{origin,variant,task}',mark.practice_requirement),
+                'assignedAt',floor(extract(epoch FROM v.recommended_at))::bigint,
+                'reassignedAt',floor(extract(epoch FROM v.next_assignment))::bigint,
+                'originPractice',v.origin_practice,'task',v.task,
                 'source',coalesce(origin.choice_source,CASE WHEN v.reinforcement THEN 'reinforcement'
-                    WHEN s.recommendation->'feedback'->>'retry'='true' THEN 'retry' ELSE 'note' END),
+                    WHEN v.retry THEN 'retry' ELSE 'note' END),
                 'origin',CASE WHEN p.id IS NOT NULL THEN concat(p.contest_id,p.problem_index) END) END,
             'previousChoice',CASE WHEN prior.run_id IS NOT NULL THEN jsonb_build_object(
                 'topic',prior.topic,'skillKey',prior.skill_key,'skillLabel',prior.skill_label,
@@ -78,12 +79,8 @@ JsonValue practiceContext(Database &db, std::int64_t session, int position) {
               WHEN last_run.reflection=i.reflection AND last_run.decision->>'status'='question'
                 THEN last_run.perception#>'{practiceContext,previousChoice}' END)))
         FROM practice_items i JOIN practice_sessions s ON s.id=i.session_id
-        LEFT JOIN practice_follow_ups v ON v.profile_id=s.profile_id AND v.problem_id=i.problem_id
+        LEFT JOIN practice_follow_up_details v ON v.profile_id=s.profile_id AND v.problem_id=i.problem_id
             AND v.session_id=i.session_id AND v.position=i.position
-        LEFT JOIN practice_skills k ON k.skill_key=v.focus_skill
-        LEFT JOIN problems assigned ON assigned.id=i.problem_id
-        LEFT JOIN problem_skills mark ON mark.contest_id=assigned.contest_id
-            AND mark.problem_index=assigned.problem_index AND mark.skill_key=v.focus_skill
         LEFT JOIN diagnostic_choices origin ON origin.run_id=i.focus_diagnosis_run_id
         LEFT JOIN problems p ON p.id=origin.problem_id
         LEFT JOIN LATERAL (

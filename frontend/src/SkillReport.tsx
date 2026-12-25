@@ -1,7 +1,7 @@
 import { useState } from "react";
-import { problemUrl } from "./api";
+import { SkillProfile, type SkillProps } from "./SkillProfile";
 import { topicLabels as topics } from "./topics";
-import { percent, duration, firstSamples, level, rankSkills, radarGroups, type Skill, type UnsolvedProblem } from "./analyticsData";
+import { percent, duration, firstSamples, level, minimumSamples, rankSkills, radarGroups, type Skill } from "./analyticsData";
 
 export function Radar({ skills }: { skills: Skill[] }) {
   const [group, setGroup] = useState(0);
@@ -42,65 +42,41 @@ export function Radar({ skills }: { skills: Skill[] }) {
       {axes.map((s,i) => {
         if (!s) return null;
         const [cx,cy] = point(i,s.score*1.1);
-        return <circle key={s.tag} cx={cx} cy={cy} r="4" fill={firstSamples(s)<5 ? "#fff" : "#226aaa"} stroke="#226aaa">
+        return <circle key={s.tag} cx={cx} cy={cy} r="4" fill={firstSamples(s)<minimumSamples ? "#fff" : "#226aaa"} stroke="#226aaa">
           <title>{`${topics[s.tag]} · ${s.score} 分 · ${level(s)}`}</title></circle>;
       })}
     </svg>
-    <small>空心点表示不足 5 题，仅供参考。无样本方向不评分。</small>
+    <small>空心点表示不足 {minimumSamples} 题，仅供参考。无样本方向不评分。</small>
   </section>;
 }
 
-export type BacklogNavigation = { onViewBacklog: (topic: string) => void };
-
-type SkillProps = BacklogNavigation & { skills: Skill[]; links: Record<string, UnsolvedProblem[]> };
-
-function PracticeSuggestions({ skills, links, onViewBacklog }: SkillProps) {
-  const [chosen, setChosen] = useState("");
-  const candidates = skills.filter(skill => links[skill.tag]?.length);
-  const skill = candidates.find(item => item.tag === chosen) ?? candidates[0];
-  if (!skill) return null;
-  const pending = skill.total - skill.solved;
-  return <div className="practice-suggestions">
-    <div className="section-heading">
-      <h3>待补题目</h3>
-      <select aria-label="待补题目算法方向" value={skill.tag} onChange={event => setChosen(event.target.value)}>
-        {candidates.map(item => <option key={item.tag} value={item.tag}>
-          {topics[item.tag]}（{item.total - item.solved} 题）
-        </option>)}
-      </select>
-    </div>
-    <ul>{links[skill.tag].map(problem =>
-      <li key={problem.contest + "/" + problem.index}>
-        <a href={problemUrl(problem.contest, problem.index)} target="_blank" rel="noreferrer">
-          <strong>{problem.contest}{problem.index}</strong> {problem.title}
-        </a>
-        <small>{problem.difficulty ?? "未定级"} · 已尝试 {problem.attempts} 次 · {problem.day}</small>
-      </li>)}</ul>
-    <button className="button small" onClick={() => onViewBacklog(skill.tag)}>
-      查看{topics[skill.tag]}全部待补题（{pending}）
-    </button>
-  </div>;
+export function SkillReport({ skills, links, onViewBacklog }: SkillProps) {
+  const { ordered, rated, weak, strong } = rankSkills(skills);
+  return <section className="panel skill-report">
+    <div className="section-heading"><h2>个人能力画像</h2><small>{rated.length} / {ordered.length} 个方向可评估</small></div>
+    <p>{strong.length > 0 && <strong className="skill-strength">优势方向 · {strong.map(s=>topics[s.tag]+" "+s.score+" 分").join("、")}。</strong>}
+      {weak.length ? "建议优先练习"+weak.map(s=>topics[s.tag]).join("、")+"，从接近当前 Rating 的题目开始。" :
+      !rated.length ? `单个方向至少有 ${minimumSamples} 题首交已判定后再评估。` : "目前有足够样本的方向均达到良好水平。"}</p>
+    <SkillProfile skills={ordered} links={links} onViewBacklog={onViewBacklog}/>
+  </section>;
 }
 
-export function SkillReport({ skills, links, onViewBacklog }: SkillProps) {
-  const { ordered, weak } = rankSkills(skills);
+export function SkillTable({ skills }: {skills: Skill[]}) {
+  const { ordered } = rankSkills(skills);
   return <section className="panel skill-report">
-    <div className="section-heading"><h2>薄弱知识点分析</h2><small>按综合分从低到高</small></div>
-    <p>{weak.length ? "建议优先练习"+weak.map(s=>topics[s.tag]).join("、")+"，从接近当前 Rating 的题目开始。" :
-      firstSamples(ordered[0])<5 ? "单个方向至少有 5 题首交已判定后再评估。" : "目前有足够样本的方向均达到良好水平。"}</p>
-    <PracticeSuggestions skills={ordered} links={links} onViewBacklog={onViewBacklog}/>
+    <div className="section-heading"><h2>薄弱知识点分析</h2><small>全部记录 · 按综合分从低到高</small></div>
     <div className="table-scroll"><table><thead><tr>{["算法方向","尝试题数","平均难度","通过率","一次 AC 率","平均耗时","计时题数","综合分","评估"].map(t=><th key={t}>{t}</th>)}</tr></thead>
       <tbody>{ordered.map(s=><tr key={s.tag}><th scope="row">{topics[s.tag]}</th><td>{s.total}</td>
         <td>{s.difficulty ?? "—"}</td><td>{percent(s.solved,s.total)}</td><td>{percent(s.first,firstSamples(s))}</td>
         <td>{duration(s.seconds)}</td><td>{s.timed}</td><td><strong>{firstSamples(s)?s.score:"—"}</strong></td>
-        <td><span className={"pill "+(firstSamples(s)<5?"":s.score>=70?"ac":"needs-work")}>{level(s)}</span></td>
+        <td><span className={"pill "+(firstSamples(s)<minimumSamples?"":s.score>=70?"ac":"needs-work")}>{level(s)}</span></td>
       </tr>)}</tbody></table></div>
     <details><summary>统计口径与评分方法</summary>
       <p>按北京时间统计已同步、能识别题号的有效判定，忽略 SKIPPED。首交仍在判题时，后续已确认的通过记录照常统计，该题暂不计入一次 AC 率和综合分。多标签题在各方向各计一次，总数只计一次。</p>
       <p>近期训练包含今天，与此前等长的一段时间对比。有有效提交的日期计为活跃日。新尝试按第一份有效提交统计，首次通过按第一次 AC 统计，包含此前尝试过的题。一次 AC 率为新尝试中第一份提交就通过的比例，变化量用百分点表示。</p>
       <p>每天、每周分别去重。一次 AC 率按首次尝试周统计，耗时按首次 AC 周统计，仅计首次 AC 有正数本地计时的题。缺少数据的时段留空。</p>
       <p>每题通过得 55 分，第一次有效提交就通过另加 35 分。用时分为 10 × 30 ÷（30 + 分钟数），缺失时取 5。题目难度比当前 Rating 每高或低 40 分，得分相应加减 1 分，最多调整 15 分，未定级不调整。单题分限制在 0–100。</p>
-      <p>近 90 天首次尝试的题权重为 1.5，其余为 1。加入 5 个 50 分的参考样本后取加权平均。实际不足 5 题不定级。80 分起熟练，70 分起良好，60 分起待提升，45 分起薄弱，更低为重点加强。评分仅供练习参考。</p>
+      <p>近 90 天首次尝试的题权重为 1.5，其余为 1。加入 5 个 50 分的参考样本后取加权平均。实际不足 {minimumSamples} 题不定级。80 分起熟练，70 分起良好，60 分起待提升，45 分起薄弱，更低为重点加强。评分仅供练习参考。</p>
     </details>
   </section>;
 }

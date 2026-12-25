@@ -118,7 +118,9 @@ export function PracticeList({ session, revision, busy, onAction, notificationPe
     {session.items.map((item) => {
       const canPractice = session.end === null && item.acceptedAt === null;
       const origin = item.position === 1 ? session.recommendation?.origin : undefined;
-      const openProblem = () => { if (canPractice && !item.skipped && !item.running) void onAction("start", item.position); };
+      const openProblem = () => {
+        if (canPractice && !item.skipped && (!item.running || busy)) void onAction("start", item.position);
+      };
       return <article key={item.position} className={item.running ? "panel problem timing" : "panel problem"}>
         <div className="problem-head">
           <div><div className="problem-code">{item.contest}{item.index} <span>·</span> {item.rating} rating</div>
